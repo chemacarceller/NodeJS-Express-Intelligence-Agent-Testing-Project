@@ -2,8 +2,12 @@
   "name": "Intelligence_Agent",
   "version": "0.0.0",
   "private": true,
-  "scripts": {
-    "start": "DEBUG=mi-servidor:* node ./bin/www"
+"scripts": {
+    "dev": "cross-env DEBUG=mi-servidor:* node --watch ./bin/www",
+    "logs": "pm2 logs Intelligence_Agent",
+    "stop": "pm2 stop Intelligence_Agent",
+    "restart": "cross-env NODE_ENV=production pm2 restart Intelligence_Agent --update-env",
+    "start": "cross-env NODE_ENV=production pm2 start ./bin/www --name \"Intelligence_Agent\""
   },
   "dependencies": {
     "cookie-parser": "~1.4.4",
@@ -18,5 +22,8 @@
     "morgan": "^1.12.1",
     "ollama": "^0.6.4",
     "pug": "^3.0.4"
+  },
+  "devDependencies": {
+    "cross-env": "^10.1.0"
   }
 }
