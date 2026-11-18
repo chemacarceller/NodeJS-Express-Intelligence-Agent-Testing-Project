@@ -1,0 +1,11 @@
+name: intelligence-agent-project
+services: 
+  iagent:
+    build:
+      context: ../..
+      dockerfile: docker/full-project-intelligence-agent/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "4500:4500"
+    env_file:
+      - ../../.env

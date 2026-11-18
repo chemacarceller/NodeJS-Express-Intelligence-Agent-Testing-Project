@@ -2,7 +2,7 @@
   "name": "Intelligence_Agent",
   "version": "0.0.0",
   "private": true,
-"scripts": {
+  "scripts": {
     "dev": "cross-env DEBUG=mi-servidor:* node --watch ./bin/www",
     "logs": "pm2 logs Intelligence_Agent",
     "stop": "pm2 stop Intelligence_Agent",
