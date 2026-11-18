@@ -3,15 +3,15 @@
   "version": "0.0.0",
   "private": true,
   "scripts": {
-    "install:all": "npm install && npm install --prefix frontend",
+    "install:all": "npm install --no-audit && npm install --no-audit --prefix frontend && npm audit --omit=dev && npm audit --omit=dev --prefix frontend",
     "build:react": "npm run build --prefix frontend",
     "dev:react": "npx --prefix frontend vite build --watch --config frontend/vite.config.js",
-    "dev:node": "cross-env DEBUG=mi-servidor:* node --watch ./bin/www",
+    "dev:node": "cross-env DEBUG=Intelligence_Agent:* node --watch ./bin/www",
     "dev": "concurrently \"npm run dev:react\" \"npm run dev:node\"",
-    "logs": "pm2 logs AMVC_ReactJS_Testing",
-    "stop": "pm2 stop AMVC_ReactJS_Testing",
-    "restart": "npm run build:react && cross-env NODE_ENV=production pm2 restart AMVC_ReactJS_Testing --update-env",
-    "start": "npm run build:react && cross-env NODE_ENV=production pm2 start ./bin/www --name AMVC_ReactJS_Testing"
+    "logs": "pm2 logs Intelligence_Agent",
+    "stop": "pm2 stop Intelligence_Agent",
+    "restart": "npm run build:react && cross-env NODE_ENV=production pm2 restart Intelligence_Agent --update-env",
+    "start": "npm run build:react && cross-env NODE_ENV=production pm2 start ./bin/www --name Intelligence_Agent"
   },
   "dependencies": {
     "cookie-parser": "~1.4.4",
@@ -25,9 +25,7 @@
     "mongoose": "^9.10.1",
     "morgan": "^1.12.1",
     "ollama": "^0.6.4",
-    "pug": "^3.0.4",
-    "say": "^0.16.0",
-    "three": "^0.187.0"
+    "pug": "^3.0.4"
   },
   "devDependencies": {
     "concurrently": "^10.0.7",
