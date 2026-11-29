@@ -9,3 +9,9 @@ services:
       - "4500:4500"
     env_file:
       - ../../.env
+    networks:
+      - red-mongo
+      
+networks:
+  red-mongo:
+    external: true

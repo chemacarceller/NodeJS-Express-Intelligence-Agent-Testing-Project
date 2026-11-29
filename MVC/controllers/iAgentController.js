@@ -65,6 +65,10 @@ class IAgentController {
         // Expired Sessions array
         this.expiredSessions = []
 
+        // Indicates whether GROQ should be used for a session; must be set to true or false
+        this.GROQ = {};
+
+
         // Ensure that the 'this' keyword retains its context (referring to the current class)
         // when those functions are executed as callbacks or event handlers.
         this.sendMessage = this.sendMessage.bind(this);
@@ -75,6 +79,8 @@ class IAgentController {
         this.closureNotify = this.closureNotify.bind(this);
     }
 
+    // PRIVATE METHODS...
+
     // Code to execute when the timer expires
     #executeAction(id) {
 
@@ -83,7 +89,7 @@ class IAgentController {
 
             this.activity[id] = false;
             this.timers.delete(id);
-            this.timeoutActivate(id, timeOut);
+            this.#timeoutActivate(id, timeOut);
 
         } else {
 
@@ -104,13 +110,13 @@ class IAgentController {
             if (this.expiredSessions.length >= 99999) this.expiredSessions.shift()
             this.expiredSessions.push(id);
 
-            console.log("EXPIRED SESSIONS : " + this.expiredSessions)
+            console.log("EXPIRED SESSION : " + id)
         }
     }
 
 
     // This function activates a timeout for a session
-    timeoutActivate(id, timeMs) {
+    #timeoutActivate(id, timeMs) {
 
         // If they already have it, we do nothing
         if (this.timers.has(id)) return;
@@ -122,7 +128,7 @@ class IAgentController {
     }
 
     // Function to manually cancel the timer
-    timeoutCancel(id) {
+    #timeoutCancel(id) {
         if (this.timers.has(id)) {
             clearTimeout(this.timers.get(id));
             this.timers.delete(id);
@@ -130,25 +136,19 @@ class IAgentController {
     }
 
 
+
+    // PUBLIC API METHODS...
+
     // Method that initializes the AI ​​Agent for a conversation
     async initAgent (req, res) {
         
         try {
 
-            if (!this.ollama) {
-
-                // Initialize and connect an Ollama client
-                // Dynamically import the Ollama class from the official Node.js library.
-                const { Ollama } = await import('ollama');
-
-                // Creates a new instance of the Ollama client and stores it in a property of the current class (this.ollama)
-                this.ollama = new Ollama({ host: `http://${host}:${port}` });
-            }
-
             // Defines the AI's operating mode for that specific conversation.
             // Receive the conversation identifier and mode
-            const { mode } = req.body;
+            const { mode, GROQ = false, model = this.initialModel } = req.body;
 
+            // the mode parameter is mandatory
             if (!mode) throw new Error("The mode parameter is required");
 
             // Secure UUID generation using the native Node.js module
@@ -167,13 +167,13 @@ class IAgentController {
             this.activity[sessionId] = true;
 
             // We set a timeout for that conversation to check where the session is over
-            this.timeoutActivate(sessionId, timeOut);
+            this.#timeoutActivate(sessionId, timeOut);
 
             // The mode is added to the array of modes for the class corresponding to the conversation ID.
             this.mode[sessionId] = mode;
 
             // The model is added to the array of models for the class corresponding to the conversation ID.
-            this.model[sessionId] = this.initialModel;
+            this.model[sessionId] = model;
 
             // Initial value for the model type
             this.modelType[sessionId] = 'default';
@@ -184,24 +184,53 @@ class IAgentController {
             // Initial value for the model parameters
             this.parameters[sessionId] = {}
 
-            // The initialization data for this conversation is stored or updated in the database if it exist
-            
+            this.GROQ[sessionId] = GROQ;
+
+            // If we are not going to use GROQ, we will rely on Ollama, so we create the corresponding object.
+            if (GROQ == false) {
+
+                if (!this.ollama) {
+
+                    // Initialize and connect an Ollama client
+                    // Dynamically import the Ollama class from the official Node.js library.
+                    const { Ollama } = await import('ollama');
+
+                    // Creates a new instance of the Ollama client and stores it in a property of the current class (this.ollama)
+                    this.ollama = new Ollama({ host: `http://${host}:${port}` });
+                }
+            }
+
+            // We will only throw an error if we are not using GROQ and there is no ollama object
+            if ((this.ollama == null) && (GROQ == false)) throw new Error('An object pointing to ollama is required');
+            else {
+                
+                // The initialization data for this conversation is stored or updated in the database if it exist
+                
 
 
 
 
 
-            
 
 
 
-            // Si tenemos un objeto que apunte a ollama devolvemos con exito el sessionId
-            if (this.ollama == null) throw new Error('An object pointing to ollama is required');
-            else return res.status(200).json({ 
+
+
+
+
+
+
+
+
+
+                
+                // We return the sessionId of the session that has been opened on the client side
+                return res.status(200).json({ 
                     success: true, 
                     sessionId : serverSessionId,
                     message: "Agent initialized successfully"
-            });
+                });
+            }
 
         } catch (error) {
 
@@ -223,9 +252,10 @@ class IAgentController {
 
         try {
 
-            const { sessionId, modelName, from, system, parameters } = req.body;
+            const { sessionId, modelName, from='', system='', parameters='' } = req.body;
 
-            // from, system, parametres can be empty
+            // sessionId and modelName are mandatory
+            // the modelName, because we want to create a custom model based on an existing one
             if (!sessionId) throw new Error('The sessionId is required');
             if (!modelName) throw new Error('The modelName is required');
 
@@ -239,22 +269,41 @@ class IAgentController {
             // If the model is not specified, the default model is used
             let fromModel = from === '' ? default_model : from;
 
-            // Ollama doesnt exits
-            if (this.ollama == null) throw new Error('An object pointing to ollama is required');
 
-            // We make the request to create the custom model
-            const response = await this.ollama.create({
-                model: modelName,
-                from: fromModel,
-                system: system,
-                parameters: parameters,
-                stream: false
-            });
+            // If the session has not been set up to use GROQ
+            if (this.GROQ[sessionId] == false) {
+
+                // Ollama doesnt exits
+                if (this.ollama == null) throw new Error('An object pointing to ollama is required');
+
+                // We make the request to create the custom model
+                const response = await this.ollama.create({
+                    model: modelName,
+                    from: fromModel,
+                    system: system,
+                    parameters: parameters,
+                    stream: false
+                });
+
+            } else {
+
+                // This is where GROQ would come in; I’m not sure what can be done to create a new model based on a GROQ model.
+                // I don’t think anything can be done.
+
+            }
 
             // Updates or reassigns the model to the session
             this.model[sessionId] = modelName;
 
             // The conversation configuration in the database is updated to incorporate the new model
+
+
+
+
+
+
+
+
 
 
 
@@ -288,14 +337,10 @@ class IAgentController {
 
         try {
 
-            const { sessionId, system, parameters } = req.body;
+            const { sessionId, system='', parameters={} } = req.body;
 
-            // system, parameters can be empty
+            // sessionId is mandatory
             if (!sessionId) throw new Error('The sessionId is required');
-
-            // just in case...
-            this.modelSystem[sessionId] = system || '';
-            this.parameters[sessionId] = parameters || {};
 
             // We check if sessionId exist then indicate the session has activity otherwise we throw an error
             if (sessionId in this.activity) this.activity[sessionId] = true;
@@ -316,6 +361,11 @@ class IAgentController {
             // The conversation configuration in the database is updated to incorporate the new model changes
             
             
+
+
+
+
+
 
 
 
@@ -351,9 +401,10 @@ class IAgentController {
         try {
 
             // We retrieve the conversation to which the message belongs
-            const { sessionId, message, type, promptWrapper, model } = req.body;
+            const { sessionId, message, type, promptWrapper, model='' } = req.body;
 
-            // model can be empty
+            // sessionId, message, type (chat or generate) are mandatory
+            // promptWrapper is mandatory if the type is generate
             if (!sessionId)  throw new Error('The sessionId is required')
             if (!message || message.trim() == '')  throw new Error("The message cannot be empty");
             if (!type)  throw new Error("The type is required");
@@ -383,7 +434,7 @@ class IAgentController {
                     this.history[sessionId].push({ role: 'user', content: message }); 
                     break;
                 case 'SimpleDB' : 
-                    // Messages are stored in the database, even if they are not used   => Ollama_Chat collection
+                    // Messages are stored in the database, even if they are not used
 
 
 
@@ -395,7 +446,7 @@ class IAgentController {
                     this.history[sessionId] = [{ role: 'user', content: message }];
                     break;
                 case 'Medium' :
-                    // Messages are stored in a database, and an intermediate-level mechanism is applied to generate the history.   => Ollama_Chat collection
+                    // Messages are stored in a database, and an intermediate-level mechanism is applied to generate the history
                     
 
 
@@ -405,7 +456,7 @@ class IAgentController {
 
                     break;
                 case 'Advanced' :
-                    // Messages are stored in a database, and an intermediate-level mechanism is applied to generate the history.   => Ollama_Chat collection
+                    // Messages are stored in a database, and an intermediate-level mechanism is applied to generate the history
                     
                     
                     
@@ -416,7 +467,7 @@ class IAgentController {
                     break;
                 default: 
                 case 'NormalDB' :
-                    // Here, the message needs to be saved to the database although it is not used  => Ollama_Chat collection
+                    // Here, the message needs to be saved to the database although it is not used
 
 
 
@@ -430,63 +481,80 @@ class IAgentController {
                     break;
             }
 
-            // Ollama doesnt exits
-            if (!this.ollama) throw new Error("Ollama client is not initialized.");
-
             // Saving the response from the request to Ollama, whether via the chat method or the generate method
             let responseOllama = null;
             let textResponse = ""; 
 
-            if (type === 'chat') {
+            // If we are not using GROQ
+            if (this.GROQ[sessionId] == false) {
 
-                // If the operating mode is 'custom', the system prompt is injected.
-                const systemPrompt = {
-                    role: 'system',
-                    content: this.modelSystem[sessionId]
-                };
+                // Ollama doesnt exits
+                if (!this.ollama) throw new Error("Ollama client is not initialized.");
 
-                // We add the systemPrompt as the first message if the model type is custom
-                const areIdentical = (objA, objB) => {
-                    if (!objA || !objB) return false;
-                    const keysA = Object.keys(objA);
-                    if (keysA.length !== Object.keys(objB).length) return false;
-                    return keysA.every(key => objA[key] === objB[key]);
-                };
-                if (this.modelType[sessionId] === 'custom' && !areIdentical(this.history[sessionId][0], systemPrompt)) {
-                    this.history[sessionId].unshift(systemPrompt);
+                // Depending on type chat versus generate
+                if (type === 'chat') {
+
+                    // If the operating mode is 'custom', the system prompt is injected.
+                    const systemPrompt = {
+                        role: 'system',
+                        content: this.modelSystem[sessionId]
+                    };
+
+                    // We add the systemPrompt as the first message if the model type is custom
+                    const areIdentical = (objA, objB) => {
+                        if (!objA || !objB) return false;
+                        const keysA = Object.keys(objA);
+                        if (keysA.length !== Object.keys(objB).length) return false;
+                        return keysA.every(key => objA[key] === objB[key]);
+                    };
+                    if (this.modelType[sessionId] === 'custom' && !areIdentical(this.history[sessionId][0], systemPrompt)) {
+                        this.history[sessionId].unshift(systemPrompt);
+                    }
+
+                    // The request is made to ollama.chat
+                    responseOllama = await this.ollama.chat({
+                        model: theModel,
+                        ...this.parameters[sessionId],
+                        messages: this.history[sessionId],
+                        stream: false 
+                    });
+
+                    textResponse = responseOllama.message.content;
+
+                } else if (type==='generate') {
+
+                    // The request is made to ollama.generate
+                    // In this case, since only one message is being sent, the systemPrompt goes into the system parameter.
+                    responseOllama = await this.ollama.generate({
+                        model: theModel,
+                        ...this.parameters[sessionId],
+                        system : this.modelSystem[sessionId],
+                        prompt: promptWrapper.replace('{{message}}', message), 
+                        stream: false
+                    }); 
+
+                    textResponse = responseOllama.response.trim(); 
                 }
-
-                // The request is made to ollama.chat
-                responseOllama = await this.ollama.chat({
-                    model: theModel,
-                    ...this.parameters[sessionId],
-                    messages: this.history[sessionId],
-                    stream: false 
-                });
-
-                textResponse = responseOllama.message.content;
-
-            } else if (type==='generate') {
-
-                // The request is made to ollama.generate
-                // In this case, since only one message is being sent, the systemPrompt goes into the system parameter.
-                responseOllama = await this.ollama.generate({
-                    model: theModel,
-                    ...this.parameters[sessionId],
-                    system : this.modelSystem[sessionId],
-                    prompt: promptWrapper.replace('{{message}}', message), 
-                    stream: false
-                }); 
-
-                textResponse = responseOllama.response.trim(); 
+                else  throw new Error("The type field is wrong");
             }
-            else  throw new Error("The type field is wrong");
+            else {
+
+                // The GROQ code for making a request to the selected model would go here
+
+            }
 
             if (this.mode[sessionId] === 'NormalNoDB' || this.mode[sessionId] === 'NormalDB') { 
                 this.history[sessionId].push({ role: 'assistant', content: textResponse }); 
             } 
             if (this.mode[sessionId] === 'SimpleDB' || this.mode[sessionId] === 'NormalDB' || this.mode[sessionId] === 'Medium' || this.mode[sessionId] === 'Advanced') {
-                // The AI's response will also be stored in the database on those cases   => Ollama_Chat collection
+                
+                
+                
+                // The AI's response will also be stored in the database on those cases
+
+
+
+
 
 
 
@@ -525,7 +593,7 @@ class IAgentController {
 
             const { sessionId } = req.body;
 
-            // Validation
+            // sessionId is mandatory
             if (!sessionId) throw new Error('The sessionId is required')
 
             // If the sessionId is in the list of expired sessions, we return the message to show, it is not an error message 
@@ -564,6 +632,7 @@ class IAgentController {
 
          try {
 
+            // activeSessionIds array is mandatory
             const { activeSessionIds } = req.body;
 
             if (!activeSessionIds) throw new Error('The Array activeSessionIds is required')
@@ -589,7 +658,6 @@ class IAgentController {
             });
         }
     }
-
 }
 
 module.exports = IAgentController;
