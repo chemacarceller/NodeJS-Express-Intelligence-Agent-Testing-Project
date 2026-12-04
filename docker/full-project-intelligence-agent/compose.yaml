@@ -1,5 +1,6 @@
 name: intelligence-agent-project
-services: 
+
+services:
   iagent:
     build:
       context: ../..
@@ -9,9 +10,43 @@ services:
       - "4500:4500"
     env_file:
       - ../../.env
+    entrypoint: >
+      sh -c '
+      if [ "$$HOST_OLLAMA" = "localhost" ] || [ "$$HOST_OLLAMA" = "127.0.0.1" ]; then
+        export HOST_OLLAMA="host.docker.internal";
+      fi;
+      exec pm2-runtime start ./bin/www --name AMVC_ReactJS_Testing
+      '
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      mongo-server:
+        condition: service_healthy
     networks:
       - red-mongo
-      
+
+  mongo-server:
+    image: mongo:8.2
+    container_name: mongo-server
+    command: ["--auth"]
+    restart: "no"
+    ports:
+      - "27017:27017"
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: admin
+      MONGO_INITDB_ROOT_PASSWORD: eagem06
+    volumes:
+      - /run/media/ubuntu/IAMODELS/MongoDB_Data:/data/db
+      - /run/media/ubuntu/IAMODELS/MongoDB_Config:/data/configdb
+    healthcheck:
+      test: ["CMD", "mongosh", "-u", "admin", "-p", "eagem06", "--authenticationDatabase", "admin", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - red-mongo
+
 networks:
   red-mongo:
-    external: true
+    driver: bridge
