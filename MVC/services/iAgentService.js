@@ -3,7 +3,7 @@ const mongoToolInstance = require('../../config/mongoToolInstance');
 
 class IAgentService { 
     constructor() {
-        this.iAgentRepository = new IAgentRepository(mongoToolInstance);;
+        this.iAgentRepository = new IAgentRepository(mongoToolInstance);
     }
 
     async insertConfigEntry(configData) {

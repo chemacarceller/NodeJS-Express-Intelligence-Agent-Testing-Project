@@ -1,6 +1,6 @@
 const mongoose = require('mongoose');
 
-// Colección 1: AI_Config
+// Collection 1: AI_Config
 const iAgentConfigSchema = new mongoose.Schema(
   {
     
@@ -12,7 +12,7 @@ const iAgentConfigSchema = new mongoose.Schema(
   }
 );
 
-// Colección 2: AI_Data
+// Collection 2: AI_Data
 const iAgentDataSchema = new mongoose.Schema(
   {
     

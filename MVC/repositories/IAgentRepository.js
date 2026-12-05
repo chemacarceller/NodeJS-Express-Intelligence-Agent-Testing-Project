@@ -11,9 +11,9 @@ class IAgentRepository {
 
   }
 
-  async insertConfigEntry(configData) {
+  async insertConfigEntry(configEntry) {
     try {
-      return await this.mongoTool.insert(this.configModel, configData);
+      return await this.mongoTool.insert(this.configModel, configEntry);
     } catch (error) {
       throw new Error('Repository error inserting into AI_Config collection', { cause: error });
     }

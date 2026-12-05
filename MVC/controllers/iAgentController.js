@@ -687,7 +687,7 @@ class IAgentController {
 
     insertConfigEntry = async (req, res, next) => {
         try {
-            const newConfig = await this.iAgentService.insertConfigEntry(req.body);
+            const newConfigEntry = await this.iAgentService.insertConfigEntry(req.body);
             res.status(201).json({
                 ok: true,
                 data: newConfig
@@ -706,7 +706,7 @@ class IAgentController {
 
     insertDataEntry = async (req, res, next) => {
         try {
-            const newConfig = await this.iAgentService.insertDataEntry(req.body);
+            const newDataEntry = await this.iAgentService.insertDataEntry(req.body);
             res.status(201).json({
                 ok: true,
                 data: newConfig
