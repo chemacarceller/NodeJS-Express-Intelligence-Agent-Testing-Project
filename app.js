@@ -68,6 +68,7 @@ app.use(expressLayouts);
 const ApiRoutes = require('./routes/IAgentRoutes');
 app.use('/api', ApiRoutes); 
 
+
 // Servir tus archivos públicos habituales (CSS, imágenes, model.glb)
 app.use(express.static(path.join(__dirname, 'public')));
 

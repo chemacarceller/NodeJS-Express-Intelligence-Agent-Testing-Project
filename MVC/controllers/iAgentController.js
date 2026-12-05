@@ -658,6 +658,71 @@ class IAgentController {
             });
         }
     }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    // Metodos para interactuar con la base de datos 
+
+    insertConfigEntry = async (req, res, next) => {
+        try {
+            const newConfig = await this.iAgentService.insertConfigEntry(req.body);
+            res.status(201).json({
+                ok: true,
+                data: newConfig
+            });            
+        } catch (error) {
+            // If a message is generated, we send the data along with a 500 error code, including the error and details.
+            // We also set success to false. Since it is a 500 error, response.ok will be false.
+            const realDetail = error.cause ? error.cause.message : error.message;
+            return res.status(500).json({
+                success: false,
+                error: 'Error in Intelligence Agent Module during insertConfigEntry process',
+                details: `${realDetail}`
+            });
+        }
+    };
+
+    insertDataEntry = async (req, res, next) => {
+        try {
+            const newConfig = await this.iAgentService.insertDataEntry(req.body);
+            res.status(201).json({
+                ok: true,
+                data: newConfig
+            });            
+        } catch (error) {
+            // If a message is generated, we send the data along with a 500 error code, including the error and details.
+            // We also set success to false. Since it is a 500 error, response.ok will be false.
+            const realDetail = error.cause ? error.cause.message : error.message;
+            return res.status(500).json({
+                success: false,
+                error: 'Error in Intelligence Agent Module during insertDataEntry process',
+                details: `${realDetail}`
+            });
+        }
+    };
+
 }
 
 module.exports = IAgentController;

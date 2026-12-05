@@ -1,7 +1,32 @@
-const IAgentModel = require('../models/IAgentModel'); 
+const { IAgentConfigModel, IAgentDataModel } = require('../models/IAgentModel'); 
 
-class IAgentRepository { 
-    constructor() {}
-};
+class IAgentRepository {
+
+  constructor(mongoTool) {
+
+    this.mongoTool = mongoTool;
+
+    this.configModel = IAgentConfigModel;
+    this.dataModel = IAgentDataModel;
+
+  }
+
+  async insertConfigEntry(configData) {
+    try {
+      return await this.mongoTool.insert(this.configModel, configData);
+    } catch (error) {
+      throw new Error('Repository error inserting into AI_Config collection', { cause: error });
+    }
+  }
+
+  async insertDataEntry(dataEntry) {
+    try {
+      return await this.mongoTool.insert(this.dataModel, dataEntry);
+    } catch (error) {
+      throw new Error('Repository error inserting into AI_Data collection', { cause: error });
+    }
+  }
+
+}
 
 module.exports = IAgentRepository;

@@ -1,12 +1,18 @@
 #!/usr/bin/env node
 
 /**
+ * Load environment variables.
+ */
+require('dotenv').config();
+
+/**
  * Module dependencies.
  */
 
 var app = require('../app');
 var debug = require('debug')('mi-servidor:server');
 var http = require('http');
+var connectDB = require('../config/database'); // Ajusta esta ruta si tu carpeta config está en otro lugar
 
 /**
  * Get port from environment and store in Express.
@@ -22,12 +28,18 @@ app.set('port', port);
 var server = http.createServer(app);
 
 /**
- * Listen on provided port, on all network interfaces.
+ * Connect to MongoDB and listen on provided port.
  */
 
-server.listen(port);
-server.on('error', onError);
-server.on('listening', onListening);
+async function startServer() {
+  await connectDB();
+
+  server.listen(port);
+  server.on('error', onError);
+  server.on('listening', onListening);
+}
+
+startServer();
 
 /**
  * Normalize a port into a number, string, or false.
@@ -86,5 +98,5 @@ function onListening() {
   var bind = typeof addr === 'string'
     ? 'pipe ' + addr
     : 'port ' + addr.port;
-  debug('Listening on ' + bind);
+  console.log('Servidor escuchando en ' + bind);
 }
