@@ -77,6 +77,10 @@ class IAgentController {
         this.fixModelSystem = this.fixModelSystem.bind(this);
         this.expiredSessionConsult = this.expiredSessionConsult.bind(this);
         this.closureNotify = this.closureNotify.bind(this);
+        this.insertDataEntry = this.insertDataEntry.bind(this);
+        this.insertConfigEntry = this.insertConfigEntry.bind(this);
+
+
     }
 
     // PRIVATE METHODS...
@@ -146,10 +150,12 @@ class IAgentController {
 
             // Defines the AI's operating mode for that specific conversation.
             // Receive the conversation identifier and mode
-            const { mode, GROQ = false, model = this.initialModel } = req.body;
+            const { mode, appName, GROQ = false, model = this.initialModel } = req.body;
 
             // the mode parameter is mandatory
             if (!mode) throw new Error("The mode parameter is required");
+
+            if (!appName) throw new Error("The appName parameter is required");
 
             // Secure UUID generation using the native Node.js module
             const timestamp = Date.now().toString(36); 
@@ -204,25 +210,18 @@ class IAgentController {
             if ((this.ollama == null) && (GROQ == false)) throw new Error('An object pointing to ollama is required');
             else {
                 
-                // The initialization data for this conversation is stored or updated in the database if it exist
+                const configEntry = {
+                    "sessionId": sessionId ,
+                    "action": 'initAgent',
+                    "appName": appName
+                }  
                 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+                try {
+                    await this.iAgentService.insertConfigEntry(configEntry);
+                } catch (error) {
+                    const realDetail = error.cause ? error.cause.message : error.message;
+                    console.error('Error guardando en MongoDB:', realDetail);
+                }
                 
                 // We return the sessionId of the session that has been opened on the client side
                 return res.status(200).json({ 
@@ -422,9 +421,52 @@ class IAgentController {
 
             // If the function has been called with a model specified, that model will be used but only for sending this message
             if (model != '') theModel = model;
+
+
+            // If the operating mode is 'custom', the system prompt is injected.
+            const systemPrompt = {
+                role: 'system',
+                content: this.modelSystem[sessionId]
+            };
+
+            // We add the systemPrompt as the first message if the model type is custom
+            const areIdentical = (objA, objB) => {
+                if (!objA || !objB) return false;
+                const keysA = Object.keys(objA);
+                if (keysA.length !== Object.keys(objB).length) return false;
+                return keysA.every(key => objA[key] === objB[key]);
+            };
+
+            if ( type === 'chat' && this.modelType[sessionId] === 'custom' && !areIdentical(this.history[sessionId]?.[0], systemPrompt)) {
+
+                this.history[sessionId].unshift(systemPrompt);
+
+                const dataEntry = {
+                    "sessionId": sessionId ,
+                    "action": type,
+                    "data": this.modelSystem[sessionId],
+                    "role": "system"
+                }  
+
+                try {
+                    if (this.mode[sessionId] !== 'SimpleNoDB' && this.mode[sessionId] !== 'NormalNoDB') await this.iAgentService.insertDataEntry(dataEntry);
+                } catch (error) {
+                    const realDetail = error.cause ? error.cause.message : error.message;
+                    console.error('Error guardando en MongoDB:', realDetail);
+                }
+            }
             
+            const dataEntry = {
+                "sessionId": sessionId,
+                "action": type,
+                "data": promptWrapper?.trim() ? promptWrapper.replace('{{message}}', message) : message,
+                "role": "user"
+            };
+
+
             // Saves the history to the database and uses it in the conversation depending on the working mode
             switch (this.mode[sessionId]) {
+
 
                 case 'SimpleNoDB' : 
                     this.history[sessionId] = [{ role: 'user', content: message }];
@@ -434,21 +476,24 @@ class IAgentController {
                     this.history[sessionId].push({ role: 'user', content: message }); 
                     break;
                 case 'SimpleDB' : 
-                    // Messages are stored in the database, even if they are not used
-
-
-
-
-
-
-
 
                     this.history[sessionId] = [{ role: 'user', content: message }];
+
+                    try {
+                        if (this.mode[sessionId] !== 'SimpleNoDB' && this.mode[sessionId] !== 'NormalNoDB') await this.iAgentService.insertDataEntry(dataEntry);
+                    } catch (error) {
+                        const realDetail = error.cause ? error.cause.message : error.message;
+                        console.error('Error guardando en MongoDB:', realDetail);
+                    }
                     break;
                 case 'Medium' :
                     // Messages are stored in a database, and an intermediate-level mechanism is applied to generate the history
-                    
-
+                    try {
+                        if (this.mode[sessionId] !== 'SimpleNoDB' && this.mode[sessionId] !== 'NormalNoDB') await this.iAgentService.insertDataEntry(dataEntry);
+                    } catch (error) {
+                        const realDetail = error.cause ? error.cause.message : error.message;
+                        console.error('Error guardando en MongoDB:', realDetail);
+                    }
 
 
 
@@ -457,27 +502,31 @@ class IAgentController {
                     break;
                 case 'Advanced' :
                     // Messages are stored in a database, and an intermediate-level mechanism is applied to generate the history
-                    
+                    try {
+                        if (this.mode[sessionId] !== 'SimpleNoDB' && this.mode[sessionId] !== 'NormalNoDB') await this.iAgentService.insertDataEntry(dataEntry);
+                    } catch (error) {
+                        const realDetail = error.cause ? error.cause.message : error.message;
+                        console.error('Error guardando en MongoDB:', realDetail);
+                    }                    
                     
                     
                
                     
 
-                    
+        
                     break;
                 default: 
                 case 'NormalDB' :
-                    // Here, the message needs to be saved to the database although it is not used
-
-
-
-
-
-
-
 
                     if (!this.history[sessionId]) this.history[sessionId] = [];
                     this.history[sessionId].push({ role: 'user', content: message }); 
+
+                    try {
+                        if (this.mode[sessionId] !== 'SimpleNoDB' && this.mode[sessionId] !== 'NormalNoDB') await this.iAgentService.insertDataEntry(dataEntry);
+                    } catch (error) {
+                        const realDetail = error.cause ? error.cause.message : error.message;
+                        console.error('Error guardando en MongoDB:', realDetail);
+                    }
                     break;
             }
 
@@ -494,23 +543,6 @@ class IAgentController {
                 // Depending on type chat versus generate
                 if (type === 'chat') {
 
-                    // If the operating mode is 'custom', the system prompt is injected.
-                    const systemPrompt = {
-                        role: 'system',
-                        content: this.modelSystem[sessionId]
-                    };
-
-                    // We add the systemPrompt as the first message if the model type is custom
-                    const areIdentical = (objA, objB) => {
-                        if (!objA || !objB) return false;
-                        const keysA = Object.keys(objA);
-                        if (keysA.length !== Object.keys(objB).length) return false;
-                        return keysA.every(key => objA[key] === objB[key]);
-                    };
-                    if (this.modelType[sessionId] === 'custom' && !areIdentical(this.history[sessionId][0], systemPrompt)) {
-                        this.history[sessionId].unshift(systemPrompt);
-                    }
-
                     // The request is made to ollama.chat
                     responseOllama = await this.ollama.chat({
                         model: theModel,
@@ -525,11 +557,16 @@ class IAgentController {
 
                     // The request is made to ollama.generate
                     // In this case, since only one message is being sent, the systemPrompt goes into the system parameter.
+
+                    const finalPrompt = promptWrapper?.trim() 
+                    ? promptWrapper.replace('{{message}}', message) 
+                    : message;
+
                     responseOllama = await this.ollama.generate({
                         model: theModel,
                         ...this.parameters[sessionId],
                         system : this.modelSystem[sessionId],
-                        prompt: promptWrapper.replace('{{message}}', message), 
+                        prompt: finalPrompt, 
                         stream: false
                     }); 
 
@@ -547,20 +584,20 @@ class IAgentController {
                 this.history[sessionId].push({ role: 'assistant', content: textResponse }); 
             } 
             if (this.mode[sessionId] === 'SimpleDB' || this.mode[sessionId] === 'NormalDB' || this.mode[sessionId] === 'Medium' || this.mode[sessionId] === 'Advanced') {
-                
-                
-                
-                // The AI's response will also be stored in the database on those cases
+                 
+                const dataEntry = {
+                    "sessionId": sessionId ,
+                    "action": type,
+                    "data": textResponse,
+                    "role": "assistant"
+                }  
 
-
-
-
-
-
-
-
-
-
+                try {
+                    if (this.mode[sessionId] !== 'SimpleNoDB' && this.mode[sessionId] !== 'NormalNoDB') await this.iAgentService.insertDataEntry(dataEntry);
+                } catch (error) {
+                    const realDetail = error.cause ? error.cause.message : error.message;
+                    console.error('Error guardando en MongoDB:', realDetail);
+                }
 
             }
 
@@ -690,7 +727,7 @@ class IAgentController {
             const newConfigEntry = await this.iAgentService.insertConfigEntry(req.body);
             res.status(201).json({
                 ok: true,
-                data: newConfig
+                data: newConfigEntry
             });            
         } catch (error) {
             // If a message is generated, we send the data along with a 500 error code, including the error and details.
@@ -709,7 +746,7 @@ class IAgentController {
             const newDataEntry = await this.iAgentService.insertDataEntry(req.body);
             res.status(201).json({
                 ok: true,
-                data: newConfig
+                data: newDataEntry
             });            
         } catch (error) {
             // If a message is generated, we send the data along with a 500 error code, including the error and details.
