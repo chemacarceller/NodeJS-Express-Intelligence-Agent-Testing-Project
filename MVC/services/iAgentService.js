@@ -22,6 +22,31 @@ class IAgentService {
         }
     }
 
+    async updateConfigEntry(fields=[] ,values=[], conditionsFields=[], conditionsValues=[]) {
+
+        try {
+
+            return await this.iAgentRepository.updateConfigEntry(fields, values, conditionsFields ,conditionsValues);
+
+        } catch (error) {
+
+            throw new Error('Service failure updating config entry', { cause: error });
+        }
+    }
+
+    async selectConfigEntry(field, conditionsFields = [], conditionsValues = []) {
+
+        try {
+
+            return await this.iAgentRepository.selectConfigEntry(field, conditionsFields ,conditionsValues);
+
+        } catch (error) {
+
+            throw new Error('Service failure updating config entry', { cause: error });
+        }
+    }
+
+
     async insertDataEntry(configData) {
 
         try {

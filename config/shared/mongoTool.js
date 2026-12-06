@@ -81,9 +81,9 @@ class mongoTool {
                         let pkValues = [];
                         pks.forEach( element => pkValues.push(document[element]));
                         this.#existDocument(model, pks, pkValues)
-                        .then( (condicion) => {
+                        .then( (condition) => {
                             // If it doesnt exist another document with the pks restriction
-                            if (condicion == false) {        
+                            if (condition == false) {        
                                 // Updating the document
                                 return model.findOneAndUpdate( this.#condition, this.#genJson(fields, values), {new : false, runSettersOnQuery : true })
                                 .then( result => resolve("Document updated : " + result))
@@ -171,6 +171,7 @@ class mongoTool {
             else this.#condition = this.#genJson(conditionFields, conditionValues);
         return this;
     }
+
 
 
 

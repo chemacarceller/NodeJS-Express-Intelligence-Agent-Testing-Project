@@ -14,8 +14,4 @@ router.post('/fix-model-system', iAgentController.fixModelSystem);
 router.post('/expired-session-consult', iAgentController.expiredSessionConsult);
 router.post('/closure-notify', iAgentController.closureNotify);
 
-// Endpoints within /api/mongo
-router.post('/mongo/insertConfigEntry', iAgentController.insertConfigEntry);
-router.post('/mongo/insertDataEntry', iAgentController.insertDataEntry);
-
 module.exports = router;

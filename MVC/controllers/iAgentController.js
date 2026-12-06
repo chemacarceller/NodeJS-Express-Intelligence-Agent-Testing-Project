@@ -77,8 +77,8 @@ class IAgentController {
         this.fixModelSystem = this.fixModelSystem.bind(this);
         this.expiredSessionConsult = this.expiredSessionConsult.bind(this);
         this.closureNotify = this.closureNotify.bind(this);
-        this.insertDataEntry = this.insertDataEntry.bind(this);
-        this.insertConfigEntry = this.insertConfigEntry.bind(this);
+        this.#insertDataEntry = this.#insertDataEntry.bind(this);
+        this.#insertConfigEntry = this.#insertConfigEntry.bind(this);
 
 
     }
@@ -86,7 +86,7 @@ class IAgentController {
     // PRIVATE METHODS...
 
     // Code to execute when the timer expires
-    #executeAction(id) {
+    async #executeAction(id) {
 
         // If the session is active, we set it to false and create a new timer
         if (this.activity[id] === true) {
@@ -113,6 +113,20 @@ class IAgentController {
             // So that the length is always under 100000 when it is full we remove the first entry
             if (this.expiredSessions.length >= 99999) this.expiredSessions.shift()
             this.expiredSessions.push(id);
+
+            try {
+
+                let action = await this.#selectConfigEntry('action', ['sessionId'], [id] );
+                action.push('closureNotify');
+                let update_dates = await this.#selectConfigEntry('update_dates', ['sessionId'], [id] );
+                update_dates.push(new Date())
+
+                await this.#updateConfigEntry(['enabled', 'finish_date' ,'action', 'update_dates'],
+                                              [false, new Date(),  action, update_dates], ['sessionId'], [id]);
+            } catch (error) {
+                const realDetail = error.cause ? error.cause.message : error.message;
+                console.error('Error guardando en MongoDB:', realDetail);
+            }
 
             console.log("EXPIRED SESSION : " + id)
         }
@@ -212,12 +226,12 @@ class IAgentController {
                 
                 const configEntry = {
                     "sessionId": sessionId ,
-                    "action": 'initAgent',
+                    "action": ['initAgent'],
                     "appName": appName
                 }  
                 
                 try {
-                    await this.iAgentService.insertConfigEntry(configEntry);
+                    await this.#insertConfigEntry(configEntry);
                 } catch (error) {
                     const realDetail = error.cause ? error.cause.message : error.message;
                     console.error('Error guardando en MongoDB:', realDetail);
@@ -296,19 +310,19 @@ class IAgentController {
 
             // The conversation configuration in the database is updated to incorporate the new model
 
+            try {
 
+                let action = await this.#selectConfigEntry('action', ['sessionId'], [sessionId] );
+                action.push('createCustomModel');
+                let update_dates = await this.#selectConfigEntry('update_dates', ['sessionId'], [sessionId] );
+                update_dates.push(new Date())
 
-
-
-
-
-
-
-
-
-
-
-
+                await this.#updateConfigEntry(['modelName','from' , 'system_prompt', 'parameters', 'action', 'update_dates'],
+                                              [modelName, from, system, parameters,  action, update_dates], ['sessionId'], [sessionId]);
+            } catch (error) {
+                const realDetail = error.cause ? error.cause.message : error.message;
+                console.error('Error guardando en MongoDB:', realDetail);
+            }
 
             // Respond to the HTTP client to close the request
             return res.status(200).json({ 
@@ -332,7 +346,7 @@ class IAgentController {
 
     
     // Function that sets the system propmpt and parameters of the model
-    fixModelSystem(req, res) {
+    async fixModelSystem(req, res) {
 
         try {
 
@@ -359,19 +373,19 @@ class IAgentController {
 
             // The conversation configuration in the database is updated to incorporate the new model changes
             
-            
+            try {
 
+                let action = await this.#selectConfigEntry('action', ['sessionId'], [sessionId] );
+                action.push('fixModelSystem');
+                let update_dates = await this.#selectConfigEntry('update_dates', ['sessionId'], [sessionId] );
+                update_dates.push(new Date())
 
-
-
-
-
-
-
-
-
-
-
+                await this.#updateConfigEntry(['modelName', 'system_prompt', 'parameters', 'action', 'update_dates'],
+                                              ['custom', system, parameters,  action, update_dates], ['sessionId'], [sessionId]);
+            } catch (error) {
+                const realDetail = error.cause ? error.cause.message : error.message;
+                console.error('Error guardando en MongoDB:', realDetail);
+            }
 
             // Respond to the HTTP client to close the request
             return res.status(200).json({ 
@@ -442,14 +456,14 @@ class IAgentController {
                 this.history[sessionId].unshift(systemPrompt);
 
                 const dataEntry = {
-                    "sessionId": sessionId ,
+                    "sessionId": sessionId,
                     "action": type,
-                    "data": this.modelSystem[sessionId],
+                    "message": message,
                     "role": "system"
-                }  
+                };
 
                 try {
-                    if (this.mode[sessionId] !== 'SimpleNoDB' && this.mode[sessionId] !== 'NormalNoDB') await this.iAgentService.insertDataEntry(dataEntry);
+                    if (this.mode[sessionId] !== 'SimpleNoDB' && this.mode[sessionId] !== 'NormalNoDB') await this.#insertDataEntry(dataEntry);
                 } catch (error) {
                     const realDetail = error.cause ? error.cause.message : error.message;
                     console.error('Error guardando en MongoDB:', realDetail);
@@ -459,7 +473,8 @@ class IAgentController {
             const dataEntry = {
                 "sessionId": sessionId,
                 "action": type,
-                "data": promptWrapper?.trim() ? promptWrapper.replace('{{message}}', message) : message,
+                "prompt_wrapper" : promptWrapper,
+                "message": message,
                 "role": "user"
             };
 
@@ -480,7 +495,7 @@ class IAgentController {
                     this.history[sessionId] = [{ role: 'user', content: message }];
 
                     try {
-                        if (this.mode[sessionId] !== 'SimpleNoDB' && this.mode[sessionId] !== 'NormalNoDB') await this.iAgentService.insertDataEntry(dataEntry);
+                        if (this.mode[sessionId] !== 'SimpleNoDB' && this.mode[sessionId] !== 'NormalNoDB') await this.#insertDataEntry(dataEntry);
                     } catch (error) {
                         const realDetail = error.cause ? error.cause.message : error.message;
                         console.error('Error guardando en MongoDB:', realDetail);
@@ -489,7 +504,7 @@ class IAgentController {
                 case 'Medium' :
                     // Messages are stored in a database, and an intermediate-level mechanism is applied to generate the history
                     try {
-                        if (this.mode[sessionId] !== 'SimpleNoDB' && this.mode[sessionId] !== 'NormalNoDB') await this.iAgentService.insertDataEntry(dataEntry);
+                        if (this.mode[sessionId] !== 'SimpleNoDB' && this.mode[sessionId] !== 'NormalNoDB') await this.#insertDataEntry(dataEntry);
                     } catch (error) {
                         const realDetail = error.cause ? error.cause.message : error.message;
                         console.error('Error guardando en MongoDB:', realDetail);
@@ -503,7 +518,7 @@ class IAgentController {
                 case 'Advanced' :
                     // Messages are stored in a database, and an intermediate-level mechanism is applied to generate the history
                     try {
-                        if (this.mode[sessionId] !== 'SimpleNoDB' && this.mode[sessionId] !== 'NormalNoDB') await this.iAgentService.insertDataEntry(dataEntry);
+                        if (this.mode[sessionId] !== 'SimpleNoDB' && this.mode[sessionId] !== 'NormalNoDB') await this.#insertDataEntry(dataEntry);
                     } catch (error) {
                         const realDetail = error.cause ? error.cause.message : error.message;
                         console.error('Error guardando en MongoDB:', realDetail);
@@ -522,7 +537,7 @@ class IAgentController {
                     this.history[sessionId].push({ role: 'user', content: message }); 
 
                     try {
-                        if (this.mode[sessionId] !== 'SimpleNoDB' && this.mode[sessionId] !== 'NormalNoDB') await this.iAgentService.insertDataEntry(dataEntry);
+                        if (this.mode[sessionId] !== 'SimpleNoDB' && this.mode[sessionId] !== 'NormalNoDB') await this.#insertDataEntry(dataEntry);
                     } catch (error) {
                         const realDetail = error.cause ? error.cause.message : error.message;
                         console.error('Error guardando en MongoDB:', realDetail);
@@ -586,14 +601,14 @@ class IAgentController {
             if (this.mode[sessionId] === 'SimpleDB' || this.mode[sessionId] === 'NormalDB' || this.mode[sessionId] === 'Medium' || this.mode[sessionId] === 'Advanced') {
                  
                 const dataEntry = {
-                    "sessionId": sessionId ,
+                    "sessionId": sessionId,
                     "action": type,
-                    "data": textResponse,
+                    "message": textResponse,
                     "role": "assistant"
-                }  
+                };
 
                 try {
-                    if (this.mode[sessionId] !== 'SimpleNoDB' && this.mode[sessionId] !== 'NormalNoDB') await this.iAgentService.insertDataEntry(dataEntry);
+                    if (this.mode[sessionId] !== 'SimpleNoDB' && this.mode[sessionId] !== 'NormalNoDB') await this.#insertDataEntry(dataEntry);
                 } catch (error) {
                     const realDetail = error.cause ? error.cause.message : error.message;
                     console.error('Error guardando en MongoDB:', realDetail);
@@ -722,44 +737,63 @@ class IAgentController {
 
     // Metodos para interactuar con la base de datos 
 
-    insertConfigEntry = async (req, res, next) => {
+    #insertConfigEntry = async (configEntry) => {
+
         try {
-            const newConfigEntry = await this.iAgentService.insertConfigEntry(req.body);
-            res.status(201).json({
-                ok: true,
-                data: newConfigEntry
-            });            
+
+            const newConfigEntry = await this.iAgentService.insertConfigEntry(configEntry);
+            return newConfigEntry;
+
         } catch (error) {
-            // If a message is generated, we send the data along with a 500 error code, including the error and details.
-            // We also set success to false. Since it is a 500 error, response.ok will be false.
+
             const realDetail = error.cause ? error.cause.message : error.message;
-            return res.status(500).json({
-                success: false,
-                error: 'Error in Intelligence Agent Module during insertConfigEntry process',
-                details: `${realDetail}`
-            });
+            throw new Error(`Error in Intelligence Agent Module during insertConfigEntry process: ${realDetail}`);
         }
     };
 
-    insertDataEntry = async (req, res, next) => {
+    #updateConfigEntry = async (fields=[], values=[], conditionsFields=[], conditionsValues=[]) => {
+
         try {
-            const newDataEntry = await this.iAgentService.insertDataEntry(req.body);
-            res.status(201).json({
-                ok: true,
-                data: newDataEntry
-            });            
+
+            const newConfigEntry = await this.iAgentService.updateConfigEntry(fields, values, conditionsFields ,conditionsValues);
+            return newConfigEntry;
+
         } catch (error) {
-            // If a message is generated, we send the data along with a 500 error code, including the error and details.
-            // We also set success to false. Since it is a 500 error, response.ok will be false.
+
             const realDetail = error.cause ? error.cause.message : error.message;
-            return res.status(500).json({
-                success: false,
-                error: 'Error in Intelligence Agent Module during insertDataEntry process',
-                details: `${realDetail}`
-            });
+            throw new Error(`Error in Intelligence Agent Module during updateConfigEntry process: ${realDetail}`);
         }
     };
 
+    #selectConfigEntry = async (field, conditionsFields = [], conditionsValues = []) => {
+
+        try {
+
+            const newConfigEntry = await this.iAgentService.selectConfigEntry(field, conditionsFields ,conditionsValues);
+            return newConfigEntry;
+
+        } catch (error) {
+
+            const realDetail = error.cause ? error.cause.message : error.message;
+            throw new Error(`Error in Intelligence Agent Module during selectConfigEntry process: ${realDetail}`);
+        }
+
+
+    }
+
+    #insertDataEntry = async (dataEntry) => {
+
+        try {
+
+            const newDataEntry = await this.iAgentService.insertDataEntry(dataEntry);
+            return newDataEntry;
+
+        } catch (error) {
+
+            const realDetail = error.cause ? error.cause.message : error.message;
+            throw new Error(`Error in Intelligence Agent Module during insertDataEntry process: ${realDetail}`);
+        }
+    };
 }
 
 module.exports = IAgentController;

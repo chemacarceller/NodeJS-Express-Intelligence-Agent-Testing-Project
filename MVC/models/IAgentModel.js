@@ -13,10 +13,20 @@ const iAgentConfigSchema = new mongoose.Schema(
       trim: true,
       index: true 
     },
+    enabled: { 
+      type: Boolean, 
+      default: true 
+    },
     action: { 
-      type: String, 
-      required: true, 
-      trim: true 
+      type: [{ type: String, trim: true }], 
+      required: true,
+      validate: {
+        validator: function (arr) {
+          return Array.isArray(arr) && arr.length > 0;
+        },
+        message: 'The action field must contain at least one action.'
+      },
+      default : []
     },
     appName: { 
       type: String, 
@@ -38,13 +48,9 @@ const iAgentConfigSchema = new mongoose.Schema(
       type: String, 
       default: '' 
     },
-    prompt_wrapper: { 
-      type: String, 
-      default: '' 
-    },
-    enabled: { 
-      type: Boolean, 
-      default: true 
+    parameters: {
+      type: mongoose.Schema.Types.Mixed,
+      default: {}
     },
     start_date: { 
       type: Date, 
@@ -53,12 +59,17 @@ const iAgentConfigSchema = new mongoose.Schema(
     finish_date: { 
       type: Date, 
       default: null 
+    },
+    update_dates: { 
+      type: [Date], 
+      default: [] 
     }
   },
   {
     collection: 'AI_Config',
     timestamps: true,
-    versionKey: false
+    versionKey: false,
+    minimize: false
   }
 );
 
@@ -80,7 +91,11 @@ const iAgentDataSchema = new mongoose.Schema(
       required: true, 
       trim: true,
     },
-    data: { 
+    prompt_wrapper: { 
+      type: String, 
+      default: '' 
+    },
+    message: { 
       type: String, 
       required: true 
     },
@@ -93,7 +108,8 @@ const iAgentDataSchema = new mongoose.Schema(
   {
     collection: 'AI_Data',
     timestamps: true,
-    versionKey: false
+    versionKey: false,
+    minimize: false
   }
 );
 
