@@ -62,88 +62,79 @@ class mongoTool {
         })
     }
 
-    update(model, fields, values, pks = []) {
-        return new Promise ( (resolve, reject) => {   
-            // If the where clause send an error we stop
-            if (this.#error != null) reject(error);
-            if (this.#condition == "") reject(new Error("The condition has not been passed"));
-            // Generate the modified document
-            model.find(this.#condition)
-            .then( (document) => {
-                if (document.length > 0) {
-                    // If there is only one document to update this is the easy case
-                    if (document.length == 1) {
-                        // Modifying the fields to be updated
-                        fields.forEach ( (field, index) => {
-                            document[field] = values[index];
-                        })
-                        // Cheking if the modified document exist in its primary keys
-                        let pkValues = [];
-                        pks.forEach( element => pkValues.push(document[element]));
-                        this.#existDocument(model, pks, pkValues)
-                        .then( (condition) => {
-                            // If it doesnt exist another document with the pks restriction
-                            if (condition == false) {        
-                                // Updating the document
-                                return model.findOneAndUpdate( this.#condition, this.#genJson(fields, values), {new : false, runSettersOnQuery : true })
-                                .then( result => resolve("Document updated : " + result))
-                                .catch( error => reject(error))
-                            // The document already exists with regard to primary keys.
-                            } else reject("The document you are trying to update is not possible with regard to primary keys.");
-                        })
-                        .catch( error => reject(error));
-                    } else {
-                        // There are more than one document to be update, this is the complex case
-                        // Getting all the documents of the collection
-                        model.find()
-                        .then( (result) => {
-                            // Getting the documents that fit the condition
-                            model.find(this.#condition)
-                            .then ( (document) => {
-                                // Modifying the documents that fit the condition in the result of all the documents
-                                result.forEach( (element) => {
-                                    document.forEach( (oneDocument) => {
-                                        if (JSON.stringify(element) === JSON.stringify(oneDocument) ) {
-                                            fields.forEach ( (field, index) => {
-                                                element[field] = values[index]
-                                            })
-                                        }
-                                    })
-                                })
-                                // Cheking if the modified document exist in its primary keys
-                                // Creating a Map for each document to be modified with the primary keys
-                                let pksMap = [];
-                                result.forEach( (oneDocument) => {
-                                    let theMap = new Map();
-                                    pks.forEach( element => {
-                                        theMap.set(element, oneDocument[element]);
-                                    })
-                                    pksMap.push(theMap);
-                                });
-                                // Passing the Map array
-                                // the existDocument method distingues between passing an array with values or an array with maps
-                                this.#existDocument(model, pks, pksMap)
-                                .then( (condition) => {
-                                    // If it is passed the condition restriction...
-                                    if (condition == false) {        
-                                        // Updating the document
-                                        return model.updateMany( this.#condition, this.#genJson(fields, values), {new : false, runSettersOnQuery : true })
-                                        .then( result => resolve("Document updated : " + result))
-                                        .catch( error => reject(error))
-                                    // The document already exists with regard to primary keys.
-                                    } else reject("The document you are trying to update is not possible with regard to primary keys.");
-                                })
-                                .catch( error => reject(error));
-                            })
-                            .catch( error => reject(error));
-                        })
-                        .catch( error => reject(error));
-                    }
-                } else reject("The document you are trying to update has not been found.");
-            })
-            .catch( error => reject(error));
+    async update(model, fields, values, pks = []) {
+
+        if (this.#error != null) throw this.#error;
+        if (this.#condition === "") throw new Error("The condition has not been passed");
+
+        const documents = await model.find(this.#condition);
+
+        if (documents.length === 0) {
+            throw new Error("The document you are trying to update has not been found.");
+        }
+
+        if (documents.length === 1) {
+
+            const singleDoc = documents[0];
+
+            fields.forEach((field, index) => {
+                singleDoc[field] = values[index];
+            });
+
+            const pkValues = pks.map(element => singleDoc[element]);
+            const exists = await this.#existDocument(model, pks, pkValues);
+
+            if (exists) {
+                throw new Error("The document you are trying to update is not possible with regard to primary keys.");
+            }
+
+            const result = await model.findOneAndUpdate(
+                this.#condition,
+                this.#genJson(fields, values),
+                { returnDocument: 'before', runSettersOnQuery: true }
+            );
+            return "Document updated : " + result;
+        }
+
+    
+        const allDocuments = await model.find();
+
+        allDocuments.forEach((element) => {
+
+            documents.forEach((oneDocument) => {
+
+                if (element._id.equals(oneDocument._id)) {
+
+                    fields.forEach((field, index) => {
+                        element[field] = values[index];
+                    });
+                }
+            });
         });
+
+        const pksMap = allDocuments.map((oneDocument) => {
+
+            const theMap = new Map();
+            pks.forEach(element => {
+                theMap.set(element, oneDocument[element]);
+            });
+            return theMap;
+        });
+
+        const exists = await this.#existDocument(model, pks, pksMap);
+
+        if (exists) {
+            throw new Error("The document you are trying to update is not possible with regard to primary keys.");
+        }
+
+        const result = await model.updateMany(
+            this.#condition,
+            this.#genJson(fields, values),
+            { runSettersOnQuery: true }
+        );
+        return "Document updated : " + JSON.stringify(result);
     }
+
 
     delete(model) {
         return new Promise ( (resolve, reject) => {

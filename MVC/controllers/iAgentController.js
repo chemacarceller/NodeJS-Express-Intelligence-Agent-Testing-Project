@@ -679,28 +679,34 @@ class IAgentController {
         }
     }
 
-    // Method that carries out the closure of requested sessions
+    #queue = Promise.resolve();
+
     async closureNotify(req, res) {
 
-         try {
+        const task = this.#queue.then(async () => {
 
-            // activeSessionIds array is mandatory
             const { activeSessionIds } = req.body;
 
-            if (!activeSessionIds) throw new Error('The Array activeSessionIds is required')
+            if (!Array.isArray(activeSessionIds)) {
+                throw new Error('The Array activeSessionIds is required');
+            }
 
-            // For each ID, we set its activity status to false and release the resources
-            activeSessionIds.forEach( (sessionId) => {
+            for (const sessionId of activeSessionIds) {
                 this.activity[sessionId] = false;
-                this.#executeAction(sessionId);
-            })
+                await this.#executeAction(sessionId);
+            }
+        });
 
-            return res.sendStatus(204); 
+        
+        this.#queue = task.catch(() => {});
+
+        try {
+            
+            await task;
+            return res.sendStatus(204);
 
         } catch (error) {
 
-            // If a message is generated, we send the data along with a 500 error code, including the error and details.
-            // We also set success to false. Since it is a 500 error, response.ok will be false.
             const realDetail = error.cause ? error.cause.message : error.message;
 
             return res.status(500).json({
@@ -710,6 +716,8 @@ class IAgentController {
             });
         }
     }
+
+
 
 
 
