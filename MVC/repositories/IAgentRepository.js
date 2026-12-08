@@ -1,4 +1,5 @@
 const { IAgentConfigModel, IAgentDataModel } = require('../models/IAgentModel'); 
+const mongoToolInstance = require('../../config/mongoToolInstance');
 
 class IAgentRepository {
 
@@ -11,6 +12,22 @@ class IAgentRepository {
 
         this.insertDataEntry = this.insertDataEntry.bind(this);
         this.insertConfigEntry = this.insertConfigEntry.bind(this);
+        this.updateConfigEntry = this.updateConfigEntry.bind(this);
+        this.selectOneConfigEntry = this.selectOneConfigEntry.bind(this);
+        this.selectAllConfigEntry = this.selectAllConfigEntry.bind(this);
+        this.selectOneDataEntry = this.selectOneDataEntry.bind(this);
+        this.selectAllDataEntry = this.selectAllDataEntry.bind(this);
+    }
+
+    async insertDataEntry(dataEntry) {
+
+        try {
+            const dataDocument = new this.dataModel(dataEntry);
+            return await this.mongoTool.insert(this.dataModel, dataDocument, [], "id");
+        } catch (error) {
+            console.error("REAL DETAIL MONGO:", error);
+            throw new Error('Repository error inserting into AI_Data collection', { cause: error });
+        }
     }
 
     async insertConfigEntry(configEntry) {
@@ -34,7 +51,7 @@ class IAgentRepository {
         }  
     }
 
-    async selectConfigEntry(field, conditionsFields = [], conditionsValues = []) {
+    async selectOneConfigEntry(field, conditionsFields = [], conditionsValues = []) {
     
         try {
 
@@ -43,25 +60,100 @@ class IAgentRepository {
                 query[condField] = conditionsValues[index];
             });
 
-            const result = await this.configModel.findOne(query).select(field);
-        
-            return result ? result[field] : null;
+            const isAll = field === 'all' || (Array.isArray(field) && field.includes('all'));
+
+            const result = await this.configModel
+            .findOne(query)
+            .select(isAll ? '' : field)
+            .lean();
+
+            return Array.isArray(field) || field === 'all' ? result : result?.[field] ?? null;
 
         } catch (error) {
             throw new Error(`Repository error selecting from AI_Config collection: ${error.message}`);
         }
     }
 
-    async insertDataEntry(dataEntry) {
+    async selectAllConfigEntry(field, conditionsFields = [], conditionsValues = [], sort = {}) {
 
         try {
-            const dataDocument = new this.dataModel(dataEntry);
-            return await this.mongoTool.insert(this.dataModel, dataDocument, [], "id");
+
+            const query = {};
+
+            conditionsFields.forEach((condField, index) => {
+                query[condField] = conditionsValues[index];
+            });
+
+            const isAll = field === 'all' || (Array.isArray(field) && field.includes('all'));
+
+            const result = await this.configModel
+                .find(query)
+                .select(isAll ? '' : field)
+                .sort(sort)
+                .lean();
+
+            if (!result.length) return null;
+
+            return Array.isArray(field) || isAll 
+                ? result 
+                : result.map(item => item[field]);
+
         } catch (error) {
-            console.error("REAL DETAIL MONGO:", error);
-            throw new Error('Repository error inserting into AI_Data collection', { cause: error });
+            throw new Error(`Repository error selecting from AI_Config collection: ${error.message}`);
+        }
+    }
+
+    async selectOneDataEntry(field, conditionsFields = [], conditionsValues = []) {
+    
+        try {
+
+            const query = {};
+            conditionsFields.forEach((condField, index) => {
+                query[condField] = conditionsValues[index];
+            });
+
+            const isAll = field === 'all' || (Array.isArray(field) && field.includes('all'));
+
+            const result = await this.dataModel
+            .findOne(query)
+            .select(isAll ? '' : field)
+            .lean();
+
+            return Array.isArray(field) || field === 'all' ? result : result?.[field] ?? null;
+
+        } catch (error) {
+            throw new Error(`Repository error selecting from AI_Config collection: ${error.message}`);
+        }
+    }
+
+    async selectAllDataEntry(field, conditionsFields = [], conditionsValues = [], sort = {}) {
+
+        try {
+
+            const query = {};
+
+            conditionsFields.forEach((condField, index) => {
+                query[condField] = conditionsValues[index];
+            });
+
+            const isAll = field === 'all' || (Array.isArray(field) && field.includes('all'));
+
+            const result = await this.dataModel
+                .find(query)
+                .select(isAll ? '' : field)
+                .sort(sort)
+                .lean();
+
+            if (!result.length) return null;
+
+            return Array.isArray(field) || isAll 
+                ? result 
+                : result.map(item => item[field]);
+
+        } catch (error) {
+            throw new Error(`Repository error selecting from AI_Config collection: ${error.message}`);
         }
     }
 }
 
-module.exports = IAgentRepository;
+module.exports = new IAgentRepository(mongoToolInstance);

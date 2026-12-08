@@ -28,13 +28,14 @@ app.set('port', port);
 var server = http.createServer(app);
 
 /**
- * Connect to MongoDB and listen on provided port.
+ * Connect to MongoDB and listen on provided port and all network interfaces.
  */
 
 async function startServer() {
   await connectDB();
 
-  server.listen(port);
+  // '0.0.0.0' asegura que escuche en todas las interfaces de red (IP local, IP pública, localhost, etc.)
+  server.listen(port, '0.0.0.0');
   server.on('error', onError);
   server.on('listening', onListening);
 }
@@ -97,6 +98,6 @@ function onListening() {
   var addr = server.address();
   var bind = typeof addr === 'string'
     ? 'pipe ' + addr
-    : 'port ' + addr.port;
-  console.log('Servidor escuchando en ' + bind);
+    : addr.address + ':' + addr.port;
+  console.log('Server listening on ' + bind);
 }

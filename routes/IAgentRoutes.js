@@ -1,17 +1,14 @@
-const IAgentController = require('../MVC/controllers/iAgentController');
-
+const iAgentController = require('../MVC/controllers/iAgentController');
 const express = require('express');
-
 const router = express.Router();
 
-const iAgentController = new IAgentController();
-
-// Endpoints within /api
-router.post('/init-agent', iAgentController.initAgent);
-router.post('/send-message', iAgentController.sendMessage);
-router.post('/create-custom-model', iAgentController.createCustomModel);
-router.post('/fix-model-system', iAgentController.fixModelSystem);
-router.post('/expired-session-consult', iAgentController.expiredSessionConsult);
-router.post('/closure-notify', iAgentController.closureNotify);
+// Endpoints within /api ...
+// Each call is wrapped in an arrow function so that iAgentController maintains its context this
+router.post('/init-agent', (req, res) => iAgentController.initAgent(req, res));
+router.post('/send-message', (req, res) => iAgentController.sendMessage(req, res));
+router.post('/create-custom-model', (req, res) => iAgentController.createCustomModel(req, res));
+router.post('/fix-model-system', (req, res) => iAgentController.fixModelSystem(req, res));
+router.post('/expired-session-consult', (req, res) => iAgentController.expiredSessionConsult(req, res));
+router.post('/closure-notify', (req, res) => iAgentController.closureNotify(req, res));
 
 module.exports = router;
