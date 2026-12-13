@@ -1,11 +1,11 @@
-const { IAgentConfigModel, IAgentDataModel } = require('../models/IAgentModel'); 
+const { IAgentConfigModel, IAgentDataModel } = require('../models/iAgentModel'); 
 const mongoToolInstance = require('../../config/mongoToolInstance');
 
 class IAgentRepository {
 
-    constructor(mongoTool) {
+    constructor() {
 
-        this.mongoTool = mongoTool;
+        this.mongoTool = mongoToolInstance;
 
         this.configModel = IAgentConfigModel;
         this.dataModel = IAgentDataModel;
@@ -25,7 +25,7 @@ class IAgentRepository {
             const dataDocument = new this.dataModel(dataEntry);
             return await this.mongoTool.insert(this.dataModel, dataDocument, [], "id");
         } catch (error) {
-            console.error("REAL DETAIL MONGO:", error);
+            console.error("REAL DETAIL MONGO : ", error);
             throw new Error('Repository error inserting into AI_Data collection', { cause: error });
         }
     }
@@ -70,7 +70,7 @@ class IAgentRepository {
             return Array.isArray(field) || field === 'all' ? result : result?.[field] ?? null;
 
         } catch (error) {
-            throw new Error(`Repository error selecting from AI_Config collection: ${error.message}`);
+            throw new Error(`Repository error selecting from AI_Config collection One method : ${error.message}`);
         }
     }
 
@@ -99,7 +99,7 @@ class IAgentRepository {
                 : result.map(item => item[field]);
 
         } catch (error) {
-            throw new Error(`Repository error selecting from AI_Config collection: ${error.message}`);
+            throw new Error(`Repository error selecting from AI_Config collection All method : ${error.message}`);
         }
     }
 
@@ -122,7 +122,7 @@ class IAgentRepository {
             return Array.isArray(field) || field === 'all' ? result : result?.[field] ?? null;
 
         } catch (error) {
-            throw new Error(`Repository error selecting from AI_Config collection: ${error.message}`);
+            throw new Error(`Repository error selecting from AI_Data collection One method : ${error.message}`);
         }
     }
 
@@ -151,9 +151,9 @@ class IAgentRepository {
                 : result.map(item => item[field]);
 
         } catch (error) {
-            throw new Error(`Repository error selecting from AI_Config collection: ${error.message}`);
+            throw new Error(`Repository error selecting from AI_Data collection All method : ${error.message}`);
         }
     }
 }
 
-module.exports = new IAgentRepository(mongoToolInstance);
+module.exports = new IAgentRepository();

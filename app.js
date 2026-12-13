@@ -48,26 +48,32 @@ app.use(cors({
 // It is an Express middleware that allows your server to understand and process data received in JSON format.
 app.use(express.json());
 
-
 // It is an Express middleware that allows your server to understand and process data sent from native HTML forms.
 app.use(express.urlencoded({ extended: true }));
 
 // Serve static files (CSS, images, client-side JS) from the 'public' folder
 app.use(express.static(path.join(__dirname, 'public')));
 
-
-// To have /react point directly to frontend/public:
-app.use('/react', express.static(path.join(__dirname, 'frontend', 'public')));
-
+// We enable the template system (Layouts) to have a common base design.
+app.use(expressLayouts); 
 
 // We enable the template system (Layouts) to have a common base design.
 app.use(expressLayouts); 
 
+// Loads and connects the main router (route aggregator from the routes folder)
+// The home route is managed via an WebRoutes.js file located within ./routes
+const WebRoutes = require('./routes/WebRoutes');
+app.use('/', WebRoutes);
 
 // The AJAX routes (classes that return res.json) managed via an ApiRoyes.js file located within ./routes
 const ApiRoutes = require('./routes/IAgentRoutes');
 app.use('/api', ApiRoutes); 
 
+// To have /react point directly to frontend/public:
+app.use('/react', express.static(path.join(__dirname, 'frontend', 'public')));
+
+// Servir tus archivos públicos habituales (CSS, imágenes, model.glb)
+app.use(express.static(path.join(__dirname, 'public')));
 
 // It serves to efficiently silence the automatic requests that web browsers make when looking for your website's icon (the favicon).
 app.get('/favicon.ico', (req, res) => res.status(204).end());

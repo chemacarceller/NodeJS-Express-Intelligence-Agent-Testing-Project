@@ -22,21 +22,23 @@ const connectDB = async () => {
 
         if (activeConfigs.length > 0) {
 
+            let currentSessionId = null;
+
             try {
 
                 let modifiedCount = 0;
 
+                // Updating each of the records whose enabled field is true
                 for (const entry of activeConfigs) {
 
+                    currentSessionId = entry.sessionId;
                     const id = entry.sessionId;
             
-                    const actions = Array.isArray(entry.action) ? [...entry.action, 'startServerNotify'] : ['startServerNotify'];
-                    const updateDates = Array.isArray(entry.update_dates) ? [...entry.update_dates, new Date()] : [new Date()];
+                    const actions = Array.isArray(entry.action) ? [...entry.action, 'initServerCloseNotify'] : ['initServerCloseNotify'];
 
-                    // Updating each of the records whose enabled field is true
                     await iAgentController.updateConfigEntry(
-                        ['enabled', 'finish_date', 'action', 'update_dates'],
-                        [false, new Date(), actions, updateDates], 
+                        ['enabled', 'finish_date', 'action'],
+                        [false, new Date(), actions], 
                         ['sessionId'], 
                         [id]
                     );
@@ -47,8 +49,9 @@ const connectDB = async () => {
                 console.log(`AI_Config initialized : ${modifiedCount} records deactivated.`);
 
             } catch (error) {
+
                 const realDetail = error.cause ? error.cause.message : error.message;
-                console.error('Error saving in MongoDB:', realDetail);
+                console.error( `[connectDB] Error deactivating AI_Config (sessionId: ${currentSessionId}): ${realDetail}`, error );
             }
             
             // Extract the unique sessionIds (ignoring nulls or empty ones)
@@ -58,7 +61,7 @@ const connectDB = async () => {
             const outputDir = path.join(__dirname, '../logs');
             await fs.mkdir(outputDir, { recursive: true });
 
-            // Query IAgentDataModel and generate a <sessionId>.txt file for each deactivated session
+            // Generates a <sessionId>.txt file for each deactivated session
             for (const sessionId of sessionIds) {
 
                 const sessionDocs = (await iAgentController.selectAllDataEntry(
@@ -76,9 +79,9 @@ const connectDB = async () => {
                 console.log(`File created : ${safeFileName} (${sessionDocs.length} documents).`);
 
                 // Delete from MongoDB only the documents that have just been saved
-                // Esto está pensado para cuando almacene la base de datos en un remositorio gratuito con limitación de almacenamiento
-                // Además debería mandar los ficheros generados a mi dropbox o mega.nz u otro 
-                // De momento queda comentado
+                // This is intended for cases where the database is stored in a free repository with storage limitations.
+                // It should also send the generated files to my Dropbox, mega.nz, or another similar service.
+                // For now, it remains commented out.
                 // if (sessionDocs.length > 0) {
                 //     const docIds = sessionDocs.map(doc => doc._id);
                 //     const deleteResult = await IAgentDataModel.deleteMany({ _id: { $in: docIds } });

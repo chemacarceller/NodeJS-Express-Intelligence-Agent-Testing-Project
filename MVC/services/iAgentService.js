@@ -1,4 +1,4 @@
-const iAgentRepository = require('../repositories/IAgentRepository');
+const iAgentRepository = require('../repositories/iAgentRepository');
 
 class IAgentService { 
 

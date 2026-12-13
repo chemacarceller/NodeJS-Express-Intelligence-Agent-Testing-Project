@@ -14,7 +14,7 @@ export default defineConfig({
     emptyOutDir: true,
     rollupOptions: {
       input: {
-        IADashboardView: resolve(__dirname, 'src/IADashboardView.jsx'),
+        DashBoardView: resolve(__dirname, 'src/DashBoardView.jsx'),
       },
       output: {
         entryFileNames: '[name].js',
