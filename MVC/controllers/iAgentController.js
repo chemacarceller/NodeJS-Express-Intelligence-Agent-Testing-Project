@@ -16,6 +16,10 @@ const iAgentService = require('../services/iAgentService');
 const host = process.env.HOST_OLLAMA || '127.0.0.1';
 const port = process.env.PORT_OLLAMA || '11434';
 
+// OLLAMA_URL and VRAM_GB may change each time a graphics card is selected from the pull
+let OLLAMA_URL = `http://${host}:${port}`;
+let VRAM_GB = Number(process.env.OLLAMA_VRAM_GB) || 4;
+
 // Determining the default model assigned to this intelligence agent
 const default_model = process.env.DEFAULT_MODEL || 'llama3.2:latest';
 
@@ -31,7 +35,7 @@ const EXPIREDSESSIONARRAYLENGTH = process.env.EXPIRED_SESSION_ARRAY_LENGTH || 99
 class IAgentController {
 
     // Working modes...
-    // Simple -> Without using conversation history
+    // ContextLess -> Without using conversation history
     // Normal -> Using all message conversation history (defaull one)
     // Basic -> Using conversation with basic algorithm difficulty ( Only the las 16 user/assintant messages)
     // Medium -> Using conversation with medium algorithm difficulty 
@@ -39,6 +43,12 @@ class IAgentController {
     // Advanced -> Using conversation with advanced algorithm difficulty 
     //    (Based on the Medium schema, but adding an extra request when generating each summary to return additional summary information 
     //     that is then incorporated into the system prompt)
+
+    // The specified operating mode is now used only for the sendMessage method in chat mode
+
+
+    // Variable en caché para no consultar /api/tags en cada petición
+    configCache = null;
 
     constructor() {
 
@@ -90,12 +100,16 @@ class IAgentController {
 
         // Ensure that the 'this' keyword retains its context (referring to the current class)
         // when those functions are executed as callbacks or event handlers.
+
+        // Methods specific to the Intelligence agent
         this.sendMessage = this.sendMessage.bind(this);
         this.initAgent = this.initAgent.bind(this);
         this.createCustomModel = this.createCustomModel.bind(this);
         this.fixModelSystem = this.fixModelSystem.bind(this);
         this.expiredSessionConsult = this.expiredSessionConsult.bind(this);
         this.closureNotify = this.closureNotify.bind(this);
+
+        // Methods related to accessing the MongoDB database, specifically its two collections: AI_Config and AI_Data
         this.insertDataEntry = this.insertDataEntry.bind(this);
         this.insertConfigEntry = this.insertConfigEntry.bind(this);
         this.updateConfigEntry = this.updateConfigEntry.bind(this);
@@ -160,7 +174,7 @@ class IAgentController {
                 const outputDir = path.join(__dirname, '../../logs');
                 await fs.mkdir(outputDir, { recursive: true });
 
-                const sessionDocs = await this.selectAllConfigEntry(
+                const sessionDocs = await this.selectAllDataEntry(
                     'all', 
                     ['sessionId'], 
                     [id], 
@@ -194,6 +208,16 @@ class IAgentController {
         }
     }
 
+    // Provides the variable num_ctx for fine-tuning the memory module (depends on the specified VRAM)
+    #detectOllamaConfig() {
+        if (VRAM_GB <= 4) {
+            return { num_ctx: 2048 };
+        }
+        if (VRAM_GB <= 8) {
+            return { num_ctx: 4096 };
+        }
+        return { num_ctx: 16384 };
+    }
 
     // This function activates a timeout for a session
     #timeoutActivate(id, timeMs) {
@@ -214,6 +238,42 @@ class IAgentController {
             this.timers.delete(id);
         }
     }
+
+    async #buildMediumContext(sessionId, summarizeFn) {
+
+        const hasSystem = this.history[sessionId][0]?.role === 'system';
+  
+        // Extract the system prompt (if any) and isolate the conversation messages
+        const systemMsg = hasSystem ? [this.history[sessionId][0]] : [];
+        let conversation = hasSystem ? this.history[sessionId].slice(1) : [...this.history[sessionId]];
+
+        // Trigger summarization when conversation messages reach 16 (or more)
+        if (conversation.length >= 16) {
+
+            // Take the oldest 8 messages to summarize, and keep the newest 8 intact
+            const messagesToSummarize = conversation.slice(0, 8);
+            const recentMessages = conversation.slice(8);
+
+            // Call your Ollama summarization helper with those 8 messages
+            const summaryText = await summarizeFn(messagesToSummarize);
+
+            // Create the summary message object
+            const summaryMessage = {
+                role: 'system', 
+                content: `<conversation_summary>\n${summaryText}\n</conversation_summary>`
+            };
+
+            // Update conversation: [Summary] + [Last 8 messages] (Total = 9 messages)
+            conversation = [summaryMessage, ...recentMessages];
+
+            // Persist the compacted history so the next cycle counts from these 9 messages
+            this.history = [...systemMsg, ...conversation];
+        }
+
+        // Return the system prompt (if present) plus up to the 15 conversation messages
+        return [...systemMsg, ...conversation.slice(0, 15)];
+    }
+
 
 
 
@@ -279,7 +339,7 @@ class IAgentController {
                     const { Ollama } = await import('ollama');
 
                     // Creates a new instance of the Ollama client and stores it in a property of the current class (this.ollama)
-                    this.ollama = new Ollama({ host: `http://${host}:${port}` });
+                    this.ollama = new Ollama({ host: `${OLLAMA_URL}` });
                 }
             }
 
@@ -357,6 +417,24 @@ class IAgentController {
                 // Ollama doesnt exits
                 if (this.ollama == null) throw new Error('An object pointing to ollama is required');
 
+
+
+
+
+
+
+                // Here, we would call the function responsible for selecting a graphics card on which to create this model;
+                // furthermore, any subsequent calls involving this model should be directed to that same card.
+                // Since this model is eventually associated with a given `sessionId`, the function that selects 
+                // the most appropriate graphics card must ensure that all requests linked to that `sessionId` are routed to that specific card.
+
+
+
+
+
+
+
+
                 // We make the request to create the custom model
                 const response = await this.ollama.create({
                     model: modelName,
@@ -414,6 +492,7 @@ class IAgentController {
 
     
     // Function that sets the system propmpt and parameters of the model
+    // Interacts only with the class itself, not with Ollama
     async fixModelSystem(req, res) {
 
         try {
@@ -557,12 +636,17 @@ class IAgentController {
             };
 
 
+            let message2Ollama = [];
+
             // Saves the history to the database and uses it in the conversation depending on the working mode
             switch (this.mode[sessionId]) {
 
-                case 'Simple' : 
+                case 'ContextLess' : 
 
-                    this.history[sessionId] = [{ role: 'user', content: message }];
+                    if (!this.history[sessionId]) this.history[sessionId] = [];
+                    this.history[sessionId].push({ role: 'user', content: message }); 
+
+                    message2Ollama = this.history[sessionId].slice(-1);
 
                     try {
 
@@ -576,10 +660,20 @@ class IAgentController {
                     break;
 
                 case 'Basic' :
+
                     // Messages are stored in a database, and a basic-level mechanism is applied to generate the history
+                    // The basic mechanism consists of sending only the last 16 messages from the user or assistant, plus an initial message if it is from the system.
 
+                    if (!this.history[sessionId]) this.history[sessionId] = [];
+                    this.history[sessionId].push({ role: 'user', content: message }); 
 
+                    // Check if the first message in history is a system prompt
+                    const hasSystem = this.history[sessionId][0]?.role === 'system';
 
+                    // If system exists, keep it first and append up to the last 16 messages (or all if fewer)
+                    message2Ollama = hasSystem
+                    ? [this.history[sessionId][0], ...this.history[sessionId].slice(1).slice(-16)]
+                    : this.history[sessionId].slice(-16);
 
                     try {
 
@@ -594,9 +688,31 @@ class IAgentController {
 
                 case 'Medium' :
                     // Messages are stored in a database, and an intermediate-level mechanism is applied to generate the history
+                    // El mecamismo nivel medio cogerá el primer mensaje si su role es system, y los 15 mensajes restantes
+                    // Si hay 16 mensajes restantes cogerá los ultimos 8 mensajes y generara un resumen que adjuntará como segundo mensaje
+                    // y le seguiran los 8 siguientes
+                    // Cuando vuelvan a haber 16 mensajes volverá a hacer lo mismo
+
+                    if (!this.history[sessionId]) this.history[sessionId] = [];
+                    this.history[sessionId].push({ role: 'user', content: message }); 
+
+                    this.#buildMediumContext(sessionId, (messagesToSummarize) => {
+
+                        // This function should return a string containing a summary of the messages passed as an attribute 
+                        let resumeMessage = '';
 
 
 
+
+
+
+
+
+
+
+                        console.log("Resume Message : " + resumeMessage)
+                        return resumeMessage;
+                    })
 
                     try {
 
@@ -611,6 +727,20 @@ class IAgentController {
 
                 case 'Advanced' :
                     // Messages are stored in a database, and an intermediate-level mechanism is applied to generate the history
+
+                    if (!this.history[sessionId]) this.history[sessionId] = [];
+                    this.history[sessionId].push({ role: 'user', content: message }); 
+
+
+
+
+
+
+
+                    // Here, message2Ollama should be obtained from the process that will be designed
+
+
+
 
 
 
@@ -632,8 +762,9 @@ class IAgentController {
                 case 'Normal' :
 
                     if (!this.history[sessionId]) this.history[sessionId] = [];
-
                     this.history[sessionId].push({ role: 'user', content: message }); 
+
+                    message2Ollama = [...this.history[sessionId]];
 
                     try {
 
@@ -660,21 +791,62 @@ class IAgentController {
                 // Depending on type chat versus generate
                 if (type === 'chat') {
 
+
+
+
+
+
+
+                    // Here, the function that selects the graphics card to which the request should be sent must be called
+                    // The OLLAMA_URL and VRAM_GB environment variables must be set
+
+
+
+
+
+
+
+
+                    // Getting num_ctx appropiate
+                    const config = this.#detectOllamaConfig();
+
                     // The request is made to ollama.chat
                     responseOllama = await this.ollama.chat({
                         model: theModel,
                         ...this.parameters[sessionId],
-                        messages: this.history[sessionId],
-                        stream: false 
+                        messages: message2Ollama,
+                        stream: false,
+                        options: {
+                            num_ctx: config.num_ctx
+                        } 
                     });
 
                     textResponse = responseOllama.message.content;
 
                 } else if (type==='generate') {
 
+
+
+
+                    
+
+
+                    // Here, the function that selects the graphics card to which the request should be sent must be called
+                    // The OLLAMA_URL and VRAM_GB environment variables must be set
+
+
+
+
+
+
+
+
+
+                    // Getting num_ctx appropiate
+                    const config = this.#detectOllamaConfig();
+
                     // The request is made to ollama.generate
                     // In this case, since only one message is being sent, the systemPrompt goes into the system parameter.
-
                     const finalPrompt = promptWrapper?.trim() 
                     ? promptWrapper.replace('{{message}}', message) 
                     : message;
@@ -684,7 +856,10 @@ class IAgentController {
                         ...this.parameters[sessionId],
                         system : this.modelSystem[sessionId],
                         prompt: finalPrompt, 
-                        stream: false
+                        stream: false,
+                        options: {
+                            num_ctx: config.num_ctx
+                        }                         
                     }); 
 
                     textResponse = responseOllama.response.trim(); 
@@ -693,17 +868,25 @@ class IAgentController {
             }
             else {
 
-                // The GROQ code for making a request to the selected model would go here
+
+
+
+
+
+                // The GROQ code for making a request to the selected model would go here   ToDo
+
+
+                
+
+
+
 
             }
 
-            // If in Normal mode, Basic mode, Medium mode, or Advanced mode, we store the AI's response in the history.
-            // In Simple mode, we do not, as the AI ​​has no memory in this mode.
-            if (this.mode[sessionId] === 'Normal' || this.mode[sessionId] === 'Basic' || this.mode[sessionId] === 'Medium' || this.mode[sessionId] === 'Advanced') { 
-                this.history[sessionId].push({ role: 'assistant', content: textResponse }); 
-            } 
+            // this.history maintains the entire history, regardless of the mode used to send messages to the AI
+            this.history[sessionId].push({ role: 'assistant', content: textResponse }); 
 
-            // All modes stores info in DB
+            // All modes also stores info in DB
             const dataEntryAssintant = {
                 "sessionId": sessionId,
                 "action": type,
