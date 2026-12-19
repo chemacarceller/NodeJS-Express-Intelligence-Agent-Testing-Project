@@ -71,6 +71,12 @@ const connectDB = async () => {
                     { createdAt: 1 }
                 )) || [];
 
+                // Optional: If you do not want to create empty files when there are no records, stop execution here
+                if (sessionDocs.length === 0) {
+                    console.log(`No documents found for session: ${sessionId}. Skipping file creation.`);
+                    return; 
+                }
+
                 const safeFileName = `${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}.txt`;
                 const filePath = path.join(outputDir, safeFileName);
                 const fileContent = JSON.stringify(sessionDocs, null, 2);

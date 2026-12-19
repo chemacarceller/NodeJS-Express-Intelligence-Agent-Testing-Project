@@ -29,7 +29,8 @@ const TIMEOUT = process.env.TIMEOUT || 999999;
 // Size of the array that internally stores expired sessions
 const EXPIREDSESSIONARRAYLENGTH = process.env.EXPIRED_SESSION_ARRAY_LENGTH || 99999;
 
-
+// Since there are two ways a session can be closed, we indicate here which one has occurred.
+let closingMessage = '';
 
 
 class IAgentController {
@@ -133,6 +134,8 @@ class IAgentController {
             this.timers.delete(id);
             this.#timeoutActivate(id, TIMEOUT);
 
+            closingMessage = 'The server session-timeout timer expired';
+
         } else {
 
             // If it was false, it means we should close the session
@@ -170,18 +173,24 @@ class IAgentController {
             // We save the data associated with this conversation in a text file that can be transferred to cloud storage
             try {
 
-                // Define the folder where the files will be saved (e.g., 'logs' folder in the root)
                 const outputDir = path.join(__dirname, '../../logs');
                 await fs.mkdir(outputDir, { recursive: true });
 
-                const sessionDocs = await this.selectAllDataEntry(
+                // If it returns null or undefined, we force it to be an empty array []
+                const sessionDocs = (await this.selectAllDataEntry(
                     'all', 
                     ['sessionId'], 
                     [id], 
                     { createdAt: 1 }
-                );
+                )) || [];
 
-                const safeFileName = `${id.replace(/[^a-zA-Z0-9_-]/g, '_')}.txt`;
+                // Optional: If you do not want to create empty files when there are no records, stop execution here
+                if (sessionDocs.length === 0) {
+                    console.log(`No documents found for session: ${id}. Skipping file creation.`);
+                    return; 
+                }
+
+                const safeFileName = `${String(id).replace(/[^a-zA-Z0-9_-]/g, '_')}.txt`;
                 const filePath = path.join(outputDir, safeFileName);
                 const fileContent = JSON.stringify(sessionDocs, null, 2);
 
@@ -204,7 +213,8 @@ class IAgentController {
                 console.error('Error creating <sessionId>.txt file from MongoDB:', realDetail);
             }
 
-            console.log("EXPIRED SESSION because the useful life has expired : " + id)
+            console.log("Session closed : " + closingMessage + " ( " + id + " )")
+            closingMessage = '';
         }
     }
 
@@ -990,6 +1000,7 @@ class IAgentController {
             for (const sessionId of activeSessionIds) {
                 try {
                     this.activity[sessionId] = false;
+                    closingMessage = 'Closed by the user '
                     await this.#executeAction(sessionId);
                 } catch (err) {
                     const detail = err.cause ? err.cause.message : err.message;
