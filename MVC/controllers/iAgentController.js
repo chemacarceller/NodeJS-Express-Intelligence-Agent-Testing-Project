@@ -24,19 +24,19 @@ let VRAM_GB = Number(process.env.OLLAMA_VRAM_GB) || 4;
 const default_model = process.env.DEFAULT_MODEL || 'llama3.2:latest';
 
 // TimeOut after which the session will be closed if it has not already been closed
-const TIMEOUT = process.env.TIMEOUT || 999999;
+const TIMEOUT = Number(process.env.TIMEOUT) || 999999;
 
 // Obtenemos las variables del entorno de variables para la gestion de los modos
-const BASIC_SIZE = process.env.BASIC_SIZE || 32;
-const NORMAL2MEDIUM = process.env.NORMAL2MEDIUM || 48
-const MEDIUM_SIZE = process.env.MEDIUM_SIZE || 24
-const MEDIUM2ADVANCED = process.env.MEDIUM2ADVANCED || 128
-const ADVANCED_SIZE = process.env.ADVANCED_SIZE || 24
+const BASIC_SIZE = Number(process.env.BASIC_SIZE) || 32;
+const NORMAL2MEDIUM = Number(process.env.NORMAL2MEDIUM) || 48
+const MEDIUM_SIZE = Number(process.env.MEDIUM_SIZE) || 24
+const MEDIUM2ADVANCED = Number(process.env.MEDIUM2ADVANCED) || 128
+const ADVANCED_SIZE = Number(process.env.ADVANCED_SIZE) || 24
 
 const GRAPHICS_POOL = process.env.GRAPHICS_POOL?.toLowerCase().trim() === 'true';
 
 // Size of the array that internally stores expired sessions
-const EXPIREDSESSIONARRAYLENGTH = process.env.EXPIRED_SESSION_ARRAY_LENGTH || 99999;
+const EXPIREDSESSIONARRAYLENGTH = Number(process.env.EXPIRED_SESSION_ARRAY_LENGTH) || 99999;
 
 
 class IAgentController {
@@ -217,6 +217,7 @@ class IAgentController {
             delete this.mode[id];
             delete this.resum[id];
             delete this.activity[id];
+            delete this.GROQ[id];
 
             // We store the session within the array of expired sessions
             if (this.expiredSessions.length >= EXPIREDSESSIONARRAYLENGTH) this.expiredSessions.shift()
@@ -227,7 +228,8 @@ class IAgentController {
             // Store the date on which the session was closed
             try {
 
-                let action = await this.selectOneConfigEntry('action', ['sessionId'], [id] );
+                
+                let action = (await this.selectOneConfigEntry('action', ['sessionId'], [id])) || [];
                 action.push('closureNotify');
 
                 await this.updateConfigEntry(['enabled', 'finish_date' ,'action'],
@@ -471,7 +473,7 @@ class IAgentController {
             }
 
             // We will only throw an error if we are not using GROQ and there is no ollama object
-            if ((this.ollama == null) && (GROQ == false)) throw new Error('An object pointing to ollama is required');
+            if (!GRAPHICS_POOL && (this.ollama == null) && (GROQ == false)) throw new Error('An object pointing to ollama is required'); 
             else {
                 
 
@@ -569,9 +571,9 @@ class IAgentController {
             // The conversation configuration in the database is updated to incorporate the new model
             try {
 
-                let action = await this.selectOneConfigEntry('action', ['sessionId'], [sessionId] );
+                let action = (await this.selectOneConfigEntry('action', ['sessionId'], [sessionId])) || [];
                 action.push('createCustomModel');
-                let update_dates = await this.selectOneConfigEntry('update_dates', ['sessionId'], [sessionId] );
+                let update_dates = (await this.selectOneConfigEntry('update_dates', ['sessionId'], [sessionId])) || [];
                 update_dates.push(new Date())
 
                 await this.updateConfigEntry(['modelName','from' , 'system_prompt', 'parameters', 'action', 'update_dates'],
@@ -646,9 +648,9 @@ class IAgentController {
                 // We only record the change if there has been a modification to the system_prompt or the parameters.
                 if (fixModelChanged === true) {
 
-                    let action = await this.selectOneConfigEntry('action', ['sessionId'], [sessionId] );
+                    let action = (await this.selectOneConfigEntry('action', ['sessionId'], [sessionId])) || [];
                     action.push('fixModelSystem');
-                    let update_dates = await this.selectOneConfigEntry('update_dates', ['sessionId'], [sessionId] );
+                    let update_dates = (await this.selectOneConfigEntry('update_dates', ['sessionId'], [sessionId])) || [];
                     update_dates.push(new Date())
 
                     await this.updateConfigEntry(['modelName', 'system_prompt', 'parameters', 'action', 'update_dates'],
