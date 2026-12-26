@@ -207,119 +207,10 @@ All wrapper methods catch low-level errors from `this.iAgentService`, unwrapping
 | `selectOneDataEntry(field, conditionsFields, conditionsValues)` | `string, Array, Array` | Queries a single record from `AI_Data`. |
 | `selectAllDataEntry(field, conditionsFields, conditionsValues, sort)` | `string, Array, Array, object` | Queries multiple records from `AI_Data` (used during log export). |
 
----
-
-## 8. Unit Tests (`node:test`)
-
-```javascript
-const { describe, it, beforeEach, afterEach, mock } = require('node:test');
-const assert = require('node:assert/strict');
-const controller = require('./IAgentController');
-
-function createMockHttp(body = {}) {
-    const req = { body };
-    const res = {
-        statusCode: null,
-        body: null,
-        status(code) { this.statusCode = code; return this; },
-        json(payload) { this.body = payload; return this; },
-        sendStatus(code) { this.statusCode = code; return this; }
-    };
-    return { req, res };
-}
-
-describe('IAgentController - Definitive Unit Test Suite', () => {
-
-    beforeEach(() => {
-        for (const timer of controller.timers.values()) clearTimeout(timer);
-        controller.timers.clear();
-
-        controller.activity = { 'sess-1': true };
-        controller.expiredSessions = [];
-        controller.history = { 'sess-1': [] };
-        controller.mode = { 'sess-1': 'Normal' };
-        controller.model = { 'sess-1': 'llama3.2:latest' };
-        controller.modelType = { 'sess-1': 'default' };
-        controller.modelSystem = { 'sess-1': '' };
-        controller.parameters = { 'sess-1': {} };
-        controller.resum = { 'sess-1': { text: '', count: 0 } };
-        controller.GROQ = { 'sess-1': false };
-        controller.ollama = {
-            chat: mock.fn(async () => ({ message: { content: 'Chat response' } })),
-            generate: mock.fn(async () => ({ response: 'Generate response' })),
-            create: mock.fn(async () => ({ status: 'success' }))
-        };
-
-        controller.iAgentService = {
-            insertDataEntry: mock.fn(async () => ({ acknowledged: true })),
-            insertConfigEntry: mock.fn(async () => ({ acknowledged: true })),
-            updateConfigEntry: mock.fn(async () => ({ modifiedCount: 1 })),
-            selectOneConfigEntry: mock.fn(async () => null),
-            selectAllDataEntry: mock.fn(async () => [])
-        };
-    });
-
-    afterEach(() => {
-        for (const timer of controller.timers.values()) clearTimeout(timer);
-        controller.timers.clear();
-        mock.restoreAll();
-    });
-
-    it('initAgent() should initialize a valid session and schedule its timer', async () => {
-        const { req, res } = createMockHttp({ mode: 'Normal', appName: 'TestApp' });
-        await controller.initAgent(req, res);
-
-        assert.equal(res.statusCode, 200);
-        assert.equal(res.body.success, true);
-        assert.ok(res.body.sessionId);
-        assert.equal(controller.activity[res.body.sessionId], true);
-        assert.equal(controller.timers.has(res.body.sessionId), true);
-    });
-
-    it('fixModelSystem() should switch modelType to custom and handle null DB fields safely', async () => {
-        const { req, res } = createMockHttp({
-            sessionId: 'sess-1',
-            system: 'You are a Node.js expert',
-            parameters: { temperature: 0.3 }
-        });
-        await controller.fixModelSystem(req, res);
-
-        assert.equal(res.statusCode, 200);
-        assert.equal(controller.modelType['sess-1'], 'custom');
-        assert.equal(controller.iAgentService.updateConfigEntry.mock.callCount(), 1);
-    });
-
-    it('sendMessage() should inject systemPrompt in custom mode and persist to DB', async () => {
-        controller.modelType['sess-1'] = 'custom';
-        controller.modelSystem['sess-1'] = 'Keep answers brief.';
-
-        const { req, res } = createMockHttp({
-            sessionId: 'sess-1',
-            message: 'Hello',
-            type: 'chat'
-        });
-        await controller.sendMessage(req, res);
-
-        assert.equal(res.statusCode, 200);
-        assert.equal(res.body.answer, 'Chat response');
-        assert.equal(controller.history['sess-1'][0].role, 'system');
-        assert.equal(controller.iAgentService.insertDataEntry.mock.callCount(), 3);
-    });
-
-    it('closureNotify() should purge all session memory including GROQ and close session', async () => {
-        const { req, res } = createMockHttp({ activeSessionIds: ['sess-1'] });
-        await controller.closureNotify(req, res);
-
-        assert.equal(res.statusCode, 204);
-        assert.equal(controller.GROQ['sess-1'], undefined);
-        assert.equal(controller.history['sess-1'], undefined);
-        assert.equal(controller.expiredSessions.includes('sess-1'), true);
-    });
-});
 ```
 
 ---
-
+```
 ### 1. System Architecture Overview
 The system is designed as a **two-tier distributed architecture** that decouples public HTTP/client traffic from intensive Large Language Model (LLM) inference, in-memory session state management, and database persistence:
 
@@ -710,65 +601,9 @@ Todos los métodos capturan errores de `this.iAgentService` extrayendo `error.ca
 | `selectAllConfigEntry(field, conditionsFields, conditionsValues, sort)` | `string, Array, Array, object` | Consulta múltiples registros en `AI_Config` ordenados por `sort`. |
 | `selectOneDataEntry(field, conditionsFields, conditionsValues)` | `string, Array, Array` | Consulta un registro único en `AI_Data`. |
 | `selectAllDataEntry(field, conditionsFields, conditionsValues, sort)` | `string, Array, Array, object` | Consulta múltiples registros en `AI_Data` (usado al volcar logs). |
+```
 
 ---
-
-## 8. Pruebas Unitarias (`node:test`)
-
-```javascript
-const { describe, it, beforeEach, afterEach, mock } = require('node:test');
-const assert = require('node:assert/strict');
-const controller = require('./IAgentController');
-
-function createMockHttp(body = {}) {
-    const req = { body };
-    const res = {
-        statusCode: null,
-        body: null,
-        status(code) { this.statusCode = code; return this; },
-        json(payload) { this.body = payload; return this; },
-        sendStatus(code) { this.statusCode = code; return this; }
-    };
-    return { req, res };
-}
-
-describe('IAgentController - Suite Definitiva de Pruebas Unitarias', () => {
-
-    beforeEach(() => {
-        for (const timer of controller.timers.values()) clearTimeout(timer);
-        controller.timers.clear();
-
-        controller.activity = { 'sess-1': true };
-        controller.expiredSessions = [];
-        controller.history = { 'sess-1': [] };
-        controller.mode = { 'sess-1': 'Normal' };
-        controller.model = { 'sess-1': 'llama3.2:latest' };
-        controller.modelType = { 'sess-1': 'default' };
-        controller.modelSystem = { 'sess-1': '' };
-        controller.parameters = { 'sess-1': {} };
-        controller.resum = { 'sess-1': { text: '', count: 0 } };
-        controller.GROQ = { 'sess-1': false };
-        controller.ollama = {
-            chat: mock.fn(async () => ({ message: { content: 'Respuesta chat' } })),
-            generate: mock.fn(async () => ({ response: 'Respuesta generate' })),
-            create: mock.fn(async () => ({ status: 'success' }))
-        };
-
-        controller.iAgentService = {
-            insertDataEntry: mock.fn(async () => ({ acknowledged: true })),
-            insertConfigEntry: mock.fn(async () => ({ acknowledged: true })),
-            updateConfigEntry: mock.fn(async () => ({ modifiedCount: 1 })),
-            selectOneConfigEntry: mock.fn(async () => null),
-            selectAllDataEntry: mock.fn(async () => [])
-        };
-    });
-
-    afterEach(() => {
-        for (const timer of controller.timers.values()) clearTimeout(timer);
-        controller.timers.clear();
-        mock.restoreAll();
-    });
-
 
 ```
 # Arquitectura Global del Sistema de Agente IA (Gateway + Core)
