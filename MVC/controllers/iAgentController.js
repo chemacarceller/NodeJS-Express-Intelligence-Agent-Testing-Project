@@ -26,11 +26,15 @@ const default_model = process.env.DEFAULT_MODEL || 'llama3.2:latest';
 // TimeOut after which the session will be closed if it has not already been closed
 const TIMEOUT = process.env.TIMEOUT || 999999;
 
+// Obtenemos las variables del entorno de variables para la gestion de los modos
+const BASIC_SIZE = process.env.BASIC_SIZE || 32;
+const NORMAL2MEDIUM = process.env.NORMAL2MEDIUM || 48
+const MEDIUM_SIZE = process.env.MEDIUM_SIZE || 24
+const MEDIUM2ADVANCED = process.env.MEDIUM2ADVANCED || 128
+const ADVANCED_SIZE = process.env.ADVANCED_SIZE || 24
+
 // Size of the array that internally stores expired sessions
 const EXPIREDSESSIONARRAYLENGTH = process.env.EXPIRED_SESSION_ARRAY_LENGTH || 99999;
-
-// Since there are two ways a session can be closed, we indicate here which one has occurred.
-let closingMessage = '';
 
 
 class IAgentController {
@@ -58,6 +62,8 @@ class IAgentController {
 
         // Object that stores an instance of the Ollama client
         this.ollama = null;
+
+        this.litellm
         
         // The default model is defined in .env and passed to the constructor
         this.initialModel=default_model;
@@ -84,6 +90,9 @@ class IAgentController {
 
         // The mode is stored for each of the conversation IDs.
         this.mode = {};
+
+        // The list of summaries for each of the conversations is stored
+        this.resum = {};
 
         // Tracks whether a given conversation is currently active
         // A timer is triggered every timeOut msec that deactivates the activity status of a conversation
@@ -123,9 +132,66 @@ class IAgentController {
 
     // PRIVATE METHODS...
 
+
+        async #runChat(params) {
+
+        if (process.env.GRAPHICS_POOL === 'true') {
+
+            const { model, messages, options = {}, stream, ...parameters } = params;
+            
+            const res = await this.litellm.chat.completions.create({
+                model,
+                messages,
+                ...parameters,
+                stream: false,
+                extra_body: { options }
+            });
+
+            return {
+                message: {
+                    role: 'assistant',
+                    content: res.choices[0].message.content
+                }
+            };
+        }
+
+        return await this.ollama.chat(params);
+    }
+
+
+    async #runGenerate(params) {
+
+        if (process.env.GRAPHICS_POOL === 'true') {
+
+            const { model, system, prompt, options = {}, stream, ...parameters } = params;
+            
+            const messages = [];
+            if (system) messages.push({ role: 'system', content: system });
+            messages.push({ role: 'user', content: prompt });
+
+            const res = await this.litellm.chat.completions.create({
+                model,
+                messages,
+                ...parameters,
+                stream: false,
+                extra_body: { options }
+            });
+
+            return {
+                response: res.choices[0].message.content
+            };
+        }
+
+        return await this.ollama.generate(params);
+    }
+
+
+
+
+
     // Code to execute when the timer expires
     // If enough time has passed, the session will expire
-    async #executeAction(id) {
+    async #executeAction(id, reason = 'The server session-timeout timer expired') {
 
         // If the session is active, we set it to false and create a new timer
         if (this.activity[id] === true) {
@@ -134,11 +200,10 @@ class IAgentController {
             this.timers.delete(id);
             this.#timeoutActivate(id, TIMEOUT);
 
-            closingMessage = 'The server session-timeout timer expired';
-
         } else {
 
             // If it was false, it means we should close the session
+            clearTimeout(this.timers.get(id));
             this.timers.delete(id);
 
             // We remove all information about that conversation from memory
@@ -148,6 +213,7 @@ class IAgentController {
             delete this.parameters[id];
             delete this.history[id];
             delete this.mode[id];
+            delete this.resum[id];
             delete this.activity[id];
 
             // We store the session within the array of expired sessions
@@ -207,14 +273,14 @@ class IAgentController {
                 //     console.log(`Deleted ${deleteResult.deletedCount} documents from AI_Data for session ${id}.`);
                 // }
 
+                const closingMessage = reason;
+                console.log("Session closed : " + closingMessage + " ( " + id + " )")
+
             } catch (error) {
 
                 const realDetail = error.cause ? error.cause.message : error.message;
                 console.error('Error creating <sessionId>.txt file from MongoDB:', realDetail);
             }
-
-            console.log("Session closed : " + closingMessage + " ( " + id + " )")
-            closingMessage = '';
         }
     }
 
@@ -234,11 +300,14 @@ class IAgentController {
 
         // If they already have it, we do nothing
         if (this.timers.has(id)) return;
-    
+
         // We start the timer
         this.timers.set(id, setTimeout(() => {
             this.#executeAction(id);
         }, timeMs));
+
+        // Prevents this timer from blocking the Node.js server from shutting down cleanly
+        this.timers.get(id).unref(); 
     }
 
     // Function to manually cancel the timer
@@ -251,38 +320,62 @@ class IAgentController {
 
     async #buildMediumContext(sessionId, summarizeFn) {
 
-        const hasSystem = this.history[sessionId][0]?.role === 'system';
-  
-        // Extract the system prompt (if any) and isolate the conversation messages
-        const systemMsg = hasSystem ? [this.history[sessionId][0]] : [];
-        let conversation = hasSystem ? this.history[sessionId].slice(1) : [...this.history[sessionId]];
+        const history = this.history[sessionId] || [];
+        const hasSystem = history[0]?.role === 'system';
 
-        // Trigger summarization when conversation messages reach 16 (or more)
-        if (conversation.length >= 16) {
+        const systemMsg = hasSystem ? [history[0]] : [];
+        const conversation = hasSystem ? history.slice(1) : [...history];
 
-            // Take the oldest 8 messages to summarize, and keep the newest 8 intact
-            const messagesToSummarize = conversation.slice(0, 8);
-            const recentMessages = conversation.slice(8);
+        const alreadySummarizedCount = this.resum[sessionId]?.count || 0;
+    
+        // Active messages (excluding system_prompt and those already summarized previously)
+        const activeMessages = conversation.slice(alreadySummarizedCount);
 
-            // Call your Ollama summarization helper with those 8 messages
-            const summaryText = await summarizeFn(messagesToSummarize);
+        // We only trigger a new summary when the number of active messages reaches MEDIUM_SIZE
+        if (activeMessages.length >= MEDIUM_SIZE) {
 
-            // Create the summary message object
+            const keepCount = Math.floor(MEDIUM_SIZE / 2);
+        
+            // Regarding the assets, we summarize the older ones and keep the most recent ones (based on keepCount)
+            const messagesToSummarize = activeMessages.slice(0, -keepCount);
+            const recentMessages = activeMessages.slice(-keepCount);
+
+            const previousSummary = this.resum[sessionId]?.text || '';
+            const summaryText = await summarizeFn(messagesToSummarize, previousSummary);
+
+            // We update the summary and add the newly summarized items to the counter
+            this.resum[sessionId] = {
+                text: summaryText,
+                count: alreadySummarizedCount + messagesToSummarize.length
+            };
+
             const summaryMessage = {
-                role: 'system', 
+                role: 'system',
                 content: `<conversation_summary>\n${summaryText}\n</conversation_summary>`
             };
 
-            // Update conversation: [Summary] + [Last 8 messages] (Total = 9 messages)
-            conversation = [summaryMessage, ...recentMessages];
-
-            // Persist the compacted history so the next cycle counts from these 9 messages
-            this.history = [...systemMsg, ...conversation];
+            return [...systemMsg, summaryMessage, ...recentMessages];
         }
 
-        // Return the system prompt (if present) plus up to the 15 conversation messages
-        return [...systemMsg, ...conversation.slice(0, 15)];
+        // If we have NOT yet reached MEDIUM_SIZE, but a previous summary already exists:
+        // We return systemMsg + the previous summary + all activeMessages accumulated so far        
+        if (this.resum[sessionId]?.text) {
+            const summaryMessage = {
+                role: 'system',
+                content: `<conversation_summary>\n${this.resum[sessionId].text}\n</conversation_summary>`
+            };
+
+            return [...systemMsg, summaryMessage, ...activeMessages];
+        }
+
+        // If it is the start of the conversation (no prior summary and < MEDIUM_SIZE)
+        return [...systemMsg, ...conversation];
     }
+
+
+
+
+
 
 
 
@@ -324,6 +417,14 @@ class IAgentController {
             // The mode is added to the array of modes for the class corresponding to the conversation ID.
             this.mode[sessionId] = mode;
 
+            // A summary object is created for that sessionId
+            // text is the generated summary text
+            // count is the number of conversation entries that the summary replaces
+            this.resum[sessionId] = {
+                text : '',
+                count : 0
+            }
+
             // The model is added to the array of models for the class corresponding to the conversation ID.
             this.model[sessionId] = model;
 
@@ -339,17 +440,33 @@ class IAgentController {
             // By default, GROQ is not used
             this.GROQ[sessionId] = GROQ;
 
-            // If we are not going to use GROQ, we will rely on Ollama, so we create the corresponding object.
+            // If we are not going to use GROQ, we will rely on LiteLLM (pool) or Ollama
             if (GROQ == false) {
 
-                if (!this.ollama) {
+                const usePool = process.env.GRAPHICS_POOL === 'true';
 
-                    // Initialize and connect an Ollama client
-                    // Dynamically import the Ollama class from the official Node.js library.
-                    const { Ollama } = await import('ollama');
+                if (usePool) {
 
-                    // Creates a new instance of the Ollama client and stores it in a property of the current class (this.ollama)
-                    this.ollama = new Ollama({ host: `${OLLAMA_URL}` });
+                    if (!this.litellm) {
+
+                        const { default: OpenAI } = await import('openai');
+                        this.litellm = new OpenAI({
+                            baseURL: process.env.LITELLM_URL || 'http://localhost:4000/v1',
+                            apiKey: process.env.LITELLM_MASTER_KEY || ''
+                        });
+                    }
+
+                } else {
+
+                    if (!this.ollama) {
+
+                        // Initialize and connect an Ollama client
+                        // Dynamically import the Ollama class from the official Node.js library.
+                        const { Ollama } = await import('ollama');
+
+                        // Creates a new instance of the Ollama client and stores it in a property of the current class (this.ollama)
+                        this.ollama = new Ollama({ host: `${OLLAMA_URL}` });
+                    }
                 }
             }
 
@@ -403,6 +520,11 @@ class IAgentController {
 
         try {
 
+            // We block the dynamic creation of models if we are using the LiteLLM pool
+            if (process.env.GRAPHICS_POOL === 'true') {
+                throw new Error('Custom model creation is not supported when running in GRAPHICS_POOL (LiteLLM) mode.');
+            }
+
             const { sessionId, modelName, from='', system='', parameters='' } = req.body;
 
             // sessionId and modelName are mandatory
@@ -426,24 +548,6 @@ class IAgentController {
 
                 // Ollama doesnt exits
                 if (this.ollama == null) throw new Error('An object pointing to ollama is required');
-
-
-
-
-
-
-
-                // Here, we would call the function responsible for selecting a graphics card on which to create this model;
-                // furthermore, any subsequent calls involving this model should be directed to that same card.
-                // Since this model is eventually associated with a given `sessionId`, the function that selects 
-                // the most appropriate graphics card must ensure that all requests linked to that `sessionId` are routed to that specific card.
-
-
-
-
-
-
-
 
                 // We make the request to create the custom model
                 const response = await this.ollama.create({
@@ -619,7 +723,9 @@ class IAgentController {
             // From the user's second message onwards, it would no longer be inserted, as it would have already been inserted previously.
             if ( type === 'chat' &&  this.modelType[sessionId] === 'custom' &&  !isDeepStrictEqual(this.history[sessionId]?.[0], systemPrompt) ) {
 
-                this.history[sessionId].unshift(systemPrompt);
+                // If a system already existed at position 0, we overwrite it; otherwise, we insert it at the beginning
+                if (this.history[sessionId]?.[0]?.role === 'system') this.history[sessionId][0] = systemPrompt;
+                else this.history[sessionId].unshift(systemPrompt);
 
                 const dataEntry = {
                     "sessionId": sessionId,
@@ -672,7 +778,7 @@ class IAgentController {
                 case 'Basic' :
 
                     // Messages are stored in a database, and a basic-level mechanism is applied to generate the history
-                    // The basic mechanism consists of sending only the last 16 messages from the user or assistant, plus an initial message if it is from the system.
+                    // The basic mechanism consists of sending only the last NASIC_SIZE messages from the user or assistant, plus an initial message if it is from the system.
 
                     if (!this.history[sessionId]) this.history[sessionId] = [];
                     this.history[sessionId].push({ role: 'user', content: message }); 
@@ -680,10 +786,10 @@ class IAgentController {
                     // Check if the first message in history is a system prompt
                     const hasSystem = this.history[sessionId][0]?.role === 'system';
 
-                    // If system exists, keep it first and append up to the last 16 messages (or all if fewer)
+                    // If system exists, keep it first and append up to the last BASIC_SIZE messages (or all if fewer)
                     message2Ollama = hasSystem
-                    ? [this.history[sessionId][0], ...this.history[sessionId].slice(1).slice(-16)]
-                    : this.history[sessionId].slice(-16);
+                    ? [this.history[sessionId][0], ...this.history[sessionId].slice(1).slice(-BASIC_SIZE)]
+                    : this.history[sessionId].slice(-BASIC_SIZE);
 
                     try {
 
@@ -697,32 +803,41 @@ class IAgentController {
                     break;
 
                 case 'Medium' :
-                    // Messages are stored in a database, and an intermediate-level mechanism is applied to generate the history
-                    // El mecamismo nivel medio cogerá el primer mensaje si su role es system, y los 15 mensajes restantes
-                    // Si hay 16 mensajes restantes cogerá los ultimos 8 mensajes y generara un resumen que adjuntará como segundo mensaje
-                    // y le seguiran los 8 siguientes
-                    // Cuando vuelvan a haber 16 mensajes volverá a hacer lo mismo
 
                     if (!this.history[sessionId]) this.history[sessionId] = [];
                     this.history[sessionId].push({ role: 'user', content: message }); 
 
-                    this.#buildMediumContext(sessionId, (messagesToSummarize) => {
+                    // If we exceed the maximum length for Medium mode, we switch to Advanced mode
+                    // Commented out until advanced mode is implemented
+                    //if (this.history[sessionId].length >= NORMAL2MEDIUM) this.mode[sessionId] = 'Medium';
 
-                        // This function should return a string containing a summary of the messages passed as an attribute 
-                        let resumeMessage = '';
+                    message2Ollama = await this.#buildMediumContext(
+                        sessionId,
+                        async (messagesToSummarize, previousSummary) => {
 
+                            const formatted = messagesToSummarize
+                            .map(m => `${m.role.toUpperCase()}: ${m.content}`)
+                            .join('\n');
 
+                            const summaryPrompt = previousSummary
+                            ? `Resumen previo:\n${previousSummary}\n\nActualiza el resumen incorporando estos nuevos mensajes de forma breve y objetiva:\n${formatted}`
+                            : `Resume de forma breve y objetiva los siguientes mensajes manteniendo los datos importantes:\n${formatted}`;
 
+                            const res = await this.#runGenerate({
+                                model: theModel,
+                                system: 'Eres un asistente especializado en resumir conversaciones de forma precisa y concisa.',
+                                prompt: summaryPrompt,
+                                stream: false,
+                                options: {
+                                    num_ctx: config.num_ctx,
+                                    temperature: 0.2 
+                                }
+                            });
 
+                            return res.response;
+                        }
+                    );
 
-
-
-
-
-
-                        console.log("Resume Message : " + resumeMessage)
-                        return resumeMessage;
-                    })
 
                     try {
 
@@ -776,6 +891,9 @@ class IAgentController {
 
                     message2Ollama = [...this.history[sessionId]];
 
+                    // If we exceed the maximum length for Normal mode, we switch to Medium mode
+                    if (this.history[sessionId].length >= NORMAL2MEDIUM) this.mode[sessionId] = 'Medium';
+
                     try {
 
                         await this.insertDataEntry(dataEntry);
@@ -801,27 +919,11 @@ class IAgentController {
                 // Depending on type chat versus generate
                 if (type === 'chat') {
 
-
-
-
-
-
-
-                    // Here, the function that selects the graphics card to which the request should be sent must be called
-                    // The OLLAMA_URL and VRAM_GB environment variables must be set
-
-
-
-
-
-
-
-
                     // Getting num_ctx appropiate
                     const config = this.#detectOllamaConfig();
 
                     // The request is made to ollama.chat
-                    responseOllama = await this.ollama.chat({
+                    responseOllama = await this.#runChat({
                         model: theModel,
                         ...this.parameters[sessionId],
                         messages: message2Ollama,
@@ -861,7 +963,7 @@ class IAgentController {
                     ? promptWrapper.replace('{{message}}', message) 
                     : message;
 
-                    responseOllama = await this.ollama.generate({
+                    responseOllama = await this.#runGenerate({
                         model: theModel,
                         ...this.parameters[sessionId],
                         system : this.modelSystem[sessionId],
@@ -1000,8 +1102,7 @@ class IAgentController {
             for (const sessionId of activeSessionIds) {
                 try {
                     this.activity[sessionId] = false;
-                    closingMessage = 'Closed by the user '
-                    await this.#executeAction(sessionId);
+                    await this.#executeAction(sessionId, 'Closed by the user');
                 } catch (err) {
                     const detail = err.cause ? err.cause.message : err.message;
                     failedSessions.push(`${sessionId} (${detail})`);

@@ -25,6 +25,7 @@
     "mongoose": "^9.13.2",
     "morgan": "^1.12.1",
     "ollama": "^0.6.4",
+    "openai": "^7.82.1",
     "pug": "^3.0.4"
   },
   "devDependencies": {
