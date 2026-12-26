@@ -503,7 +503,7 @@ EXPIRED_SESSION_ARRAY_LENGTH=99999
 ==================================================================================================
 
 
-
+```
 # Documentación Técnica Definitiva: `IAgentController` (Módulo Core del Agente IA - Español)
 
 ## 1. Descripción General
