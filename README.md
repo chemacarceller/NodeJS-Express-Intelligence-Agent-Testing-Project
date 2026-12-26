@@ -207,9 +207,8 @@ All wrapper methods catch low-level errors from `this.iAgentService`, unwrapping
 | `selectOneDataEntry(field, conditionsFields, conditionsValues)` | `string, Array, Array` | Queries a single record from `AI_Data`. |
 | `selectAllDataEntry(field, conditionsFields, conditionsValues, sort)` | `string, Array, Array, object` | Queries multiple records from `AI_Data` (used during log export). |
 
-```
+---
 
-```
 ### 1. System Architecture Overview
 The system is designed as a **two-tier distributed architecture** that decouples public HTTP/client traffic from intensive Large Language Model (LLM) inference, in-memory session state management, and database persistence:
 
@@ -387,13 +386,11 @@ EXPIRED_SESSION_ARRAY_LENGTH=99999
 * **Network Isolation:** Port `PORT_IAGENT` (`4500`) must remain private (internal Docker network, VPC, or localhost) so only `ApiIAgentController` can reach it.
 * **Disk Log Rotation (`../../logs`):** Every closed session writes a JSON `.txt` archive of its `AI_Data` records. Schedule a periodic cleanup job (*cron* / *logrotate*) or cloud storage upload to prevent disk exhaustion.
 
-```
-
 
 ==================================================================================================
 
 
-```
+
 # Documentación Técnica Definitiva: `IAgentController` (Módulo Core del Agente IA - Español)
 
 ## 1. Descripción General
