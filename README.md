@@ -318,6 +318,241 @@ describe('IAgentController - Definitive Unit Test Suite', () => {
 });
 ```
 
+---
+
+## 🇬🇧 ENGLISH VERSION
+
+### 1. System Architecture Overview
+The system is designed as a **two-tier distributed architecture** that decouples public HTTP/client traffic from intensive Large Language Model (LLM) inference, in-memory session state management, and database persistence:
+
+1. **Gateway / BFF Layer (`ApiIAgentController`):**
+   * Acts as the public HTTP facade facing the browser or client applications.
+   * Validates and forwards REST requests to the private AI microservice (`PRIVATE_AGENT_URL`).
+   * Implements a **10-second Grace Period** (`GRACE_PERIOD_MS = 10000`) backed by an in-memory `pendingClosures` (`Map`) to prevent premature session termination during page reloads (`F5`) or rapid navigation.
+   * Normalizes downstream technical errors into uniform JSON responses.
+
+2. **Core Engine Layer (`IAgentController` - Singleton):**
+   * Serves as the private AI processing engine (`PRIVATE_AGENT_URL`).
+   * Manages the full in-memory lifecycle of active sessions (`activity`, `history`, `mode`, `model`, `modelType`, `modelSystem`, `parameters`, `resum`, `GROQ`).
+   * Schedules non-blocking inactivity timers (`timers` with `.unref()`) and purges memory upon timeout or explicit closure.
+   * Routes inference requests either to a local **Ollama** instance (`GRAPHICS_POOL = false`) or to a multi-GPU cluster via **LiteLLM** (`GRAPHICS_POOL = true`).
+   * Compacts long conversation windows (`Normal` -> `Medium` with progressive summarization via `#buildMediumContext`).
+   * Serializes concurrent closures through a Promise-based **Mutex** queue (`#queue`), persists all session activity to MongoDB (`AI_Config` and `AI_Data`), and exports conversation logs to `../../logs/<sessionId>.txt` upon termination.
+
+---
+
+### 2. Topology & Component Diagram (Mermaid)
+
+```mermaid
+flowchart LR
+    Client["Web Client / App<br/>(Browser / Frontend)"]
+
+    subgraph PublicServer["Public Server (App Server)"]
+        GW["ApiIAgentController<br/>(Gateway / BFF)"]
+        GP["pendingClosures (Map)<br/>Grace Period: 10s"]
+        GW <--> GP
+    end
+
+    subgraph PrivateServer["Private Microservice (PRIVATE_AGENT_URL)"]
+        CORE["IAgentController<br/>(Core Singleton)"]
+        MEM["In-Memory State<br/>(history, mode, timers, #queue)"]
+        CORE <--> MEM
+    end
+
+    subgraph Storage["Persistence & Auditing"]
+        DB[("MongoDB<br/>AI_Config & AI_Data")]
+        LOGS["File System<br/>../../logs/&lt;sessionId&gt;.txt"]
+    end
+
+    subgraph Inference["LLM Inference Engines"]
+        OLLAMA["Local Ollama<br/>(GRAPHICS_POOL = false)"]
+        LITELLM["LiteLLM Proxy / GPU Pool<br/>(GRAPHICS_POOL = true)"]
+    end
+
+    Client -- "HTTPS / REST / sendBeacon" --> GW
+    GW -- "Internal HTTP (fetch)" --> CORE
+    CORE -- "iAgentService (CRUD)" --> DB
+    CORE -- "Export on Close" --> LOGS
+    CORE -- "Ollama SDK" --> OLLAMA
+    CORE -- "OpenAI SDK" --> LITELLM
+```
+
+---
+
+### 3. Cross-Layer Communication Matrix (Endpoints)
+
+| Operation | Gateway Endpoint (`ApiIAgentController`) | Core Endpoint (`IAgentController`) | Flow & Responsibility |
+| :--- | :--- | :--- | :--- |
+| **Initialize Session** | `POST /init-agent` (`initAgent`) | `POST /init-agent` (`initAgent`) | Gateway applies defaults (`NormalDB`, `NotDefinedApp`). Core generates `<timestamp>-<uuid>`, starts inactivity timer, instantiates Ollama or LiteLLM, and inserts `AI_Config`. |
+| **Create Custom Model** | `POST /create-custom-model` (`createCustomModel`) | `POST /create-custom-model` (`createCustomModel`) | Gateway forwards payload. Core blocks if `GRAPHICS_POOL === true`; otherwise calls `ollama.create` and updates `AI_Config`. |
+| **Set System Prompt** | `POST /fix-model-system` (`fixModelSystem`) | `POST /fix-model-system` (`fixModelSystem`) | Core sets `modelType = 'custom'`, stores `system` and `parameters` in memory, and updates `AI_Config` only when changes occur. |
+| **Send Message** | `POST /send-message` (`sendMessage`) | `POST /send-message` (`sendMessage`) | Core validates active session, builds context (`ContextLess`, `Basic`, `Medium`, `Normal`), persists to `AI_Data`, runs `#runChat` / `#runGenerate`, and returns `answer`. |
+| **Check Expiration** | `POST /expired-session-consult` (`expiredSessionConsult`) | `POST /expired-session-consult` (`expiredSessionConsult`) | Core checks whether `sessionId` is listed in `expiredSessions` and returns `status: 'expired' | 'active'`. |
+| **Notify Closure** | `POST /closure-notify` (`closureNotify`) | `POST /closure-notify` (`closureNotify`) | Gateway schedules a 10s `setTimeout` in `pendingClosures` and returns `204` immediately. On expiry, forwards to Core, which serializes cleanup via `#queue` (Mutex) and writes `.txt` log. |
+| **Cancel Closure** | `POST /closure-cancel` (`closureCancel`) | *(No Core call required)* | Handled entirely in Gateway: clears active `setTimeout` in `pendingClosures` if the user returns within 10s. |
+
+---
+
+### 4. End-to-End Critical Flows (Mermaid)
+
+#### 4.1. Conversational Inference Flow (`sendMessage`)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UI as Frontend
+    participant GW as ApiIAgentController
+    participant CORE as IAgentController
+    participant DB as MongoDB
+    participant LLM as Ollama / LiteLLM
+
+    UI->>GW: POST /send-message { sessionId, message, type }
+    GW->>CORE: POST /api/send-message
+    CORE->>CORE: Verify activity[sessionId] & !expiredSessions
+    CORE->>CORE: config = #detectOllamaConfig() (based on OLLAMA_VRAM_GB)
+    opt type === 'chat' && modelType === 'custom'
+        CORE->>CORE: Ensure systemPrompt at history[sessionId][0]
+        CORE->>DB: insertDataEntry(role: 'system')
+    end
+    CORE->>CORE: Build prompt context by mode (Normal / Basic / Medium...)
+    CORE->>DB: insertDataEntry(role: 'user')
+    alt GRAPHICS_POOL === true
+        CORE->>LLM: litellm.chat.completions.create()
+    else GRAPHICS_POOL === false
+        CORE->>LLM: ollama.chat() or ollama.generate()
+    end
+    LLM-->>CORE: Model response
+    CORE->>DB: insertDataEntry(role: 'assistant')
+    CORE-->>GW: 200 OK { success: true, history, answer }
+    GW-->>UI: 200 OK { success: true, message, answer, status: 200 }
+```
+
+#### 4.2. Deferred Closure with Grace Period vs. Page Reload (`F5`)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UI as Frontend
+    participant GW as ApiIAgentController
+    participant CORE as IAgentController
+    participant DB as MongoDB
+    participant FS as Logs (../../logs)
+
+    UI->>GW: pagehide -> POST /closure-notify { activeSessionIds: ["s1"] }
+    GW->>GW: pendingClosures.set("s1", setTimeout(10s))
+    GW-->>UI: 204 No Content (Immediate response)
+
+    alt Case A: User reloads page within 10s
+        UI->>GW: load -> POST /closure-cancel { activeSessionIds: ["s1"] }
+        GW->>GW: clearTimeout("s1") & pendingClosures.delete("s1")
+        GW-->>UI: 200 OK { cancelledIds: ["s1"] }
+        Note over CORE: Session "s1" remains untouched in Core
+    else Case B: User leaves permanently (> 10s)
+        GW->>CORE: Timer expires -> POST /api/closure-notify { activeSessionIds: ["s1"] }
+        CORE->>CORE: Enqueue in #queue (Sequential Mutex)
+        CORE->>CORE: #executeAction("s1", "Closed by the user")
+        CORE->>CORE: Purge memory + push "s1" to expiredSessions
+        CORE->>DB: updateConfigEntry(enabled: false, finish_date)
+        CORE->>DB: selectAllDataEntry("s1")
+        CORE->>FS: Write ../../logs/s1.txt
+        CORE-->>GW: 204 No Content
+    end
+```
+
+---
+
+### 5. Consolidated Environment Variables Reference (`.env`)
+
+#### Gateway Server (`ApiIAgentController`)
+```env
+HOST_IAGENT=127.0.0.1
+PORT_IAGENT=4500
+```
+
+#### Core Microservice (`IAgentController`)
+```env
+# Local Ollama Connection
+HOST_OLLAMA=127.0.0.1
+PORT_OLLAMA=11434
+OLLAMA_VRAM_GB=8
+DEFAULT_MODEL=llama3.2:latest
+
+# GPU Pool (LiteLLM)
+GRAPHICS_POOL=false
+LITELLM_URL=http://localhost:4000/v1
+LITELLM_MASTER_KEY=sk-your-master-key
+
+# Context Window & Session Management
+TIMEOUT=999999
+BASIC_SIZE=32
+NORMAL2MEDIUM=48
+MEDIUM_SIZE=24
+MEDIUM2ADVANCED=128
+ADVANCED_SIZE=24
+EXPIRED_SESSION_ARRAY_LENGTH=99999
+```
+
+---
+
+### 6. Deployment & Scalability Considerations
+* **Session Affinity (Sticky Sessions):** Because `pendingClosures` (Gateway) as well as `history`, `activity`, and `timers` (Core) live in Node.js process memory, horizontal scaling across multiple replicas or PM2 cluster workers requires **Sticky Sessions** routed by `sessionId` or externalizing state into **Redis**.
+* **Network Isolation:** Port `PORT_IAGENT` (`4500`) must remain private (internal Docker network, VPC, or localhost) so only `ApiIAgentController` can reach it.
+* **Disk Log Rotation (`../../logs`):** Every closed session writes a JSON `.txt` archive of its `AI_Data` records. Schedule a periodic cleanup job (*cron* / *logrotate*) or cloud storage upload to prevent disk exhaustion.
+
+    it('initAgent() debe inicializar una sesión válida y crear su timer', async () => {
+        const { req, res } = createMockHttp({ mode: 'Normal', appName: 'TestApp' });
+        await controller.initAgent(req, res);
+
+        assert.equal(res.statusCode, 200);
+        assert.equal(res.body.success, true);
+        assert.ok(res.body.sessionId);
+        assert.equal(controller.activity[res.body.sessionId], true);
+        assert.equal(controller.timers.has(res.body.sessionId), true);
+    });
+
+    it('fixModelSystem() debe cambiar modelType a custom y manejar campos null en BD', async () => {
+        const { req, res } = createMockHttp({
+            sessionId: 'sess-1',
+            system: 'Eres un experto en Node.js',
+            parameters: { temperature: 0.3 }
+        });
+        await controller.fixModelSystem(req, res);
+
+        assert.equal(res.statusCode, 200);
+        assert.equal(controller.modelType['sess-1'], 'custom');
+        assert.equal(controller.iAgentService.updateConfigEntry.mock.callCount(), 1);
+    });
+
+    it('sendMessage() debe inyectar systemPrompt en modo custom y persistir en BD', async () => {
+        controller.modelType['sess-1'] = 'custom';
+        controller.modelSystem['sess-1'] = 'Responde breve.';
+
+        const { req, res } = createMockHttp({
+            sessionId: 'sess-1',
+            message: 'Hola',
+            type: 'chat'
+        });
+        await controller.sendMessage(req, res);
+
+        assert.equal(res.statusCode, 200);
+        assert.equal(res.body.answer, 'Respuesta chat');
+        assert.equal(controller.history['sess-1'][0].role, 'system');
+        assert.equal(controller.iAgentService.insertDataEntry.mock.callCount(), 3);
+    });
+
+    it('closureNotify() debe limpiar toda la memoria incluyendo GROQ y cerrar sesión', async () => {
+        const { req, res } = createMockHttp({ activeSessionIds: ['sess-1'] });
+        await controller.closureNotify(req, res);
+
+        assert.equal(res.statusCode, 204);
+        assert.equal(controller.GROQ['sess-1'], undefined);
+        assert.equal(controller.history['sess-1'], undefined);
+        assert.equal(controller.expiredSessions.includes('sess-1'), true);
+    });
+});
+```
+
+
 
 ==================================================================================================
 
@@ -587,55 +822,193 @@ describe('IAgentController - Suite Definitiva de Pruebas Unitarias', () => {
         mock.restoreAll();
     });
 
-    it('initAgent() debe inicializar una sesión válida y crear su timer', async () => {
-        const { req, res } = createMockHttp({ mode: 'Normal', appName: 'TestApp' });
-        await controller.initAgent(req, res);
 
-        assert.equal(res.statusCode, 200);
-        assert.equal(res.body.success, true);
-        assert.ok(res.body.sessionId);
-        assert.equal(controller.activity[res.body.sessionId], true);
-        assert.equal(controller.timers.has(res.body.sessionId), true);
-    });
+    # Arquitectura Global del Sistema de Agente IA (Gateway + Core)
+# Global AI Agent System Architecture (Gateway + Core)
 
-    it('fixModelSystem() debe cambiar modelType a custom y manejar campos null en BD', async () => {
-        const { req, res } = createMockHttp({
-            sessionId: 'sess-1',
-            system: 'Eres un experto en Node.js',
-            parameters: { temperature: 0.3 }
-        });
-        await controller.fixModelSystem(req, res);
+> **Guía Unificada de Arquitectura / Unified Architecture Guide**  
+> **Componentes:** `ApiIAgentController` (API Gateway / BFF) + `IAgentController` (Core AI Engine)  
+> **Stack:** Node.js, HTTP/REST, Ollama / LiteLLM Pool, MongoDB
 
-        assert.equal(res.statusCode, 200);
-        assert.equal(controller.modelType['sess-1'], 'custom');
-        assert.equal(controller.iAgentService.updateConfigEntry.mock.callCount(), 1);
-    });
+---
 
-    it('sendMessage() debe inyectar systemPrompt en modo custom y persistir en BD', async () => {
-        controller.modelType['sess-1'] = 'custom';
-        controller.modelSystem['sess-1'] = 'Responde breve.';
+## 🇪🇸 VERSIÓN EN ESPAÑOL
 
-        const { req, res } = createMockHttp({
-            sessionId: 'sess-1',
-            message: 'Hola',
-            type: 'chat'
-        });
-        await controller.sendMessage(req, res);
+### 1. Visión General de la Arquitectura
+El sistema está diseñado bajo una **arquitectura distribuida de dos niveles** que desacopla la exposición pública hacia el navegador/cliente web de la ejecución intensiva de modelos de lenguaje (LLM), la gestión de memoria de sesiones y la persistencia en base de datos:
 
-        assert.equal(res.statusCode, 200);
-        assert.equal(res.body.answer, 'Respuesta chat');
-        assert.equal(controller.history['sess-1'][0].role, 'system');
-        assert.equal(controller.iAgentService.insertDataEntry.mock.callCount(), 3);
-    });
+1. **Capa Gateway / BFF (`ApiIAgentController`):**
+   * Actúa como fachada HTTP frente al frontend o aplicaciones cliente.
+   * Valida y enruta peticiones REST hacia el microservicio privado (`PRIVATE_AGENT_URL`).
+   * Implementa un **período de gracia (*Grace Period*) de 10 segundos** (`GRACE_PERIOD_MS = 10000`) mediante `pendingClosures` (`Map`) para evitar la destrucción prematura de sesiones cuando el usuario recarga la página (`F5`) o navega rápidamente entre vistas.
+   * Normaliza errores técnicos del servicio interno en respuestas JSON consistentes.
 
-    it('closureNotify() debe limpiar toda la memoria incluyendo GROQ y cerrar sesión', async () => {
-        const { req, res } = createMockHttp({ activeSessionIds: ['sess-1'] });
-        await controller.closureNotify(req, res);
+2. **Capa Core (`IAgentController` - Singleton):**
+   * Constituye el motor privado de procesamiento de IA (`PRIVATE_AGENT_URL`).
+   * Gestiona el ciclo de vida en memoria de cada sesión (`activity`, `history`, `mode`, `model`, `modelType`, `modelSystem`, `parameters`, `resum`, `GROQ`).
+   * Administra temporizadores de inactividad no bloqueantes (`timers` con `.unref()`) y purga recursos al expirar o cerrarse una sesión.
+   * Enruta inferencias hacia una instancia local de **Ollama** (`GRAPHICS_POOL = false`) o hacia un clúster de GPUs mediante **LiteLLM** (`GRAPHICS_POOL = true`).
+   * Compacta ventanas de contexto largas (`Normal` -> `Medium` con resumen progresivo en `#buildMediumContext`).
+   * Serializa cierres concurrentes mediante una cola secuencial (**Mutex** `#queue`) y persiste toda la actividad en MongoDB (`AI_Config` y `AI_Data`), volcando logs en `../../logs/<sessionId>.txt` al cerrar.
 
-        assert.equal(res.statusCode, 204);
-        assert.equal(controller.GROQ['sess-1'], undefined);
-        assert.equal(controller.history['sess-1'], undefined);
-        assert.equal(controller.expiredSessions.includes('sess-1'), true);
-    });
-});
+---
+
+### 2. Diagrama de Topología y Componentes (Mermaid)
+
+```mermaid
+flowchart LR
+    Client["Cliente Web / App<br/>(Browser / Frontend)"]
+
+    subgraph PublicServer["Servidor Público (App Server)"]
+        GW["ApiIAgentController<br/>(Gateway / BFF)"]
+        GP["pendingClosures (Map)<br/>Grace Period: 10s"]
+        GW <--> GP
+    end
+
+    subgraph PrivateServer["Microservicio Privado (PRIVATE_AGENT_URL)"]
+        CORE["IAgentController<br/>(Core Singleton)"]
+        MEM["Estado en Memoria<br/>(history, mode, timers, #queue)"]
+        CORE <--> MEM
+    end
+
+    subgraph Storage["Persistencia y Auditoría"]
+        DB[("MongoDB<br/>AI_Config & AI_Data")]
+        LOGS["Sistema de Archivos<br/>../../logs/&lt;sessionId&gt;.txt"]
+    end
+
+    subgraph Inference["Motores de Inferencia LLM"]
+        OLLAMA["Ollama Local<br/>(GRAPHICS_POOL = false)"]
+        LITELLM["LiteLLM Proxy / GPU Pool<br/>(GRAPHICS_POOL = true)"]
+    end
+
+    Client -- "HTTPS / REST / sendBeacon" --> GW
+    GW -- "HTTP Internal (fetch)" --> CORE
+    CORE -- "iAgentService (CRUD)" --> DB
+    CORE -- "Export on Close" --> LOGS
+    CORE -- "SDK Ollama" --> OLLAMA
+    CORE -- "OpenAI SDK" --> LITELLM
 ```
+
+---
+
+### 3. Matriz de Comunicación entre Capas (Endpoints)
+
+| Operación | Endpoint Gateway (`ApiIAgentController`) | Endpoint Core (`IAgentController`) | Flujo y Responsabilidad |
+| :--- | :--- | :--- | :--- |
+| **Iniciar Sesión** | `POST /init-agent` (`initAgent`) | `POST /init-agent` (`initAgent`) | Gateway asigna defaults (`NormalDB`, `NotDefinedApp`). Core genera `<timestamp>-<uuid>`, inicia timer de inactividad, instancia Ollama o LiteLLM y registra `AI_Config`. |
+| **Crear Modelo** | `POST /create-custom-model` (`createCustomModel`) | `POST /create-custom-model` (`createCustomModel`) | Gateway reenvía parámetros. Core bloquea si `GRAPHICS_POOL === true`; si es `false`, ejecuta `ollama.create` y actualiza `AI_Config`. |
+| **Fijar System Prompt** | `POST /fix-model-system` (`fixModelSystem`) | `POST /fix-model-system` (`fixModelSystem`) | Core marca `modelType = 'custom'`, guarda `system` y `parameters` en memoria y actualiza `AI_Config` solo si hubo cambios reales. |
+| **Enviar Mensaje** | `POST /send-message` (`sendMessage`) | `POST /send-message` (`sendMessage`) | Core valida sesión activa, construye contexto (`ContextLess`, `Basic`, `Medium`, `Normal`), persiste en `AI_Data`, ejecuta `#runChat` / `#runGenerate` y devuelve `answer`. |
+| **Consultar Expiración** | `POST /expired-session-consult` (`expiredSessionConsult`) | `POST /expired-session-consult` (`expiredSessionConsult`) | Core verifica si `sessionId` está en `expiredSessions` y devuelve `status: 'expired' | 'active'`. |
+| **Notificar Cierre** | `POST /closure-notify` (`closureNotify`) | `POST /closure-notify` (`closureNotify`) | Gateway programa `setTimeout` de 10s en `pendingClosures` y responde `204` inmediato. Al vencer, llama a Core, que encola el cierre en `#queue` (Mutex), limpia memoria y exporta log `.txt`. |
+| **Cancelar Cierre** | `POST /closure-cancel` (`closureCancel`) | *(No requiere llamada a Core)* | Ejecutado íntegramente en Gateway: cancela el `setTimeout` activo en `pendingClosures` si el usuario vuelve antes de 10s. |
+
+---
+
+### 4. Flujos Críticos de Extremo a Extremo (Mermaid)
+
+#### 4.1. Flujo de Inferencia Conversacional (`sendMessage`)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UI as Frontend
+    participant GW as ApiIAgentController
+    participant CORE as IAgentController
+    participant DB as MongoDB
+    participant LLM as Ollama / LiteLLM
+
+    UI->>GW: POST /send-message { sessionId, message, type }
+    GW->>CORE: POST /api/send-message
+    CORE->>CORE: Verificar activity[sessionId] & !expiredSessions
+    CORE->>CORE: config = #detectOllamaConfig() (según OLLAMA_VRAM_GB)
+    opt type === 'chat' && modelType === 'custom'
+        CORE->>CORE: Asegurar systemPrompt en history[sessionId][0]
+        CORE->>DB: insertDataEntry(role: 'system')
+    end
+    CORE->>CORE: Construir ventana según mode (Normal / Basic / Medium...)
+    CORE->>DB: insertDataEntry(role: 'user')
+    alt GRAPHICS_POOL === true
+        CORE->>LLM: litellm.chat.completions.create()
+    else GRAPHICS_POOL === false
+        CORE->>LLM: ollama.chat() o ollama.generate()
+    end
+    LLM-->>CORE: Respuesta del modelo
+    CORE->>DB: insertDataEntry(role: 'assistant')
+    CORE-->>GW: 200 OK { success: true, history, answer }
+    GW-->>UI: 200 OK { success: true, message, answer, status: 200 }
+```
+
+#### 4.2. Cierre Diferido con *Grace Period* vs. Recarga de Página (`F5`)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UI as Frontend
+    participant GW as ApiIAgentController
+    participant CORE as IAgentController
+    participant DB as MongoDB
+    participant FS as Logs (../../logs)
+
+    UI->>GW: pagehide -> POST /closure-notify { activeSessionIds: ["s1"] }
+    GW->>GW: pendingClosures.set("s1", setTimeout(10s))
+    GW-->>UI: 204 No Content (Respuesta inmediata)
+
+    alt Caso A: Usuario recarga la página antes de 10s
+        UI->>GW: load -> POST /closure-cancel { activeSessionIds: ["s1"] }
+        GW->>GW: clearTimeout("s1") & pendingClosures.delete("s1")
+        GW-->>UI: 200 OK { cancelledIds: ["s1"] }
+        Note over CORE: Sesión "s1" intacta en Core
+    else Caso B: Usuario abandona definitivamente (> 10s)
+        GW->>CORE: Timer expira -> POST /api/closure-notify { activeSessionIds: ["s1"] }
+        CORE->>CORE: Encolar en #queue (Mutex secuencial)
+        CORE->>CORE: #executeAction("s1", "Closed by the user")
+        CORE->>CORE: Purgar memoria + añadir "s1" a expiredSessions
+        CORE->>DB: updateConfigEntry(enabled: false, finish_date)
+        CORE->>DB: selectAllDataEntry("s1")
+        CORE->>FS: Guardar ../../logs/s1.txt
+        CORE-->>GW: 204 No Content
+    end
+```
+
+---
+
+### 5. Guía Consolidada de Variables de Entorno (`.env`)
+
+#### Servidor Gateway (`ApiIAgentController`)
+```env
+HOST_IAGENT=127.0.0.1
+PORT_IAGENT=4500
+```
+
+#### Microservicio Core (`IAgentController`)
+```env
+# Conexión Ollama Local
+HOST_OLLAMA=127.0.0.1
+PORT_OLLAMA=11434
+OLLAMA_VRAM_GB=8
+DEFAULT_MODEL=llama3.2:latest
+
+# Pool de GPUs (LiteLLM)
+GRAPHICS_POOL=false
+LITELLM_URL=http://localhost:4000/v1
+LITELLM_MASTER_KEY=sk-your-master-key
+
+# Gestión de Ventana de Contexto y Sesiones
+TIMEOUT=999999
+BASIC_SIZE=32
+NORMAL2MEDIUM=48
+MEDIUM_SIZE=24
+MEDIUM2ADVANCED=128
+ADVANCED_SIZE=24
+EXPIRED_SESSION_ARRAY_LENGTH=99999
+```
+
+---
+
+### 6. Consideraciones de Despliegue y Escalabilidad
+* **Afinidad de Sesión (*Sticky Sessions*):** Dado que tanto `pendingClosures` (Gateway) como `history`, `activity` y `timers` (Core) residen en la memoria del proceso Node.js, si se escala horizontalmente con múltiples réplicas o PM2 en modo *cluster*, es obligatorio configurar *Sticky Sessions* por `sessionId` o migrar el estado volátil a **Redis**.
+* **Seguridad de Red:** El puerto `PORT_IAGENT` (`4500`) debe permanecer inaccesible desde Internet (aislado en red interna/Docker/VPC) para que únicamente `ApiIAgentController` pueda invocarlo.
+* **Limpieza de Disco (`../../logs`):** Cada sesión cerrada genera un archivo `.txt` con el volcado JSON de `AI_Data`. Se recomienda configurar una tarea programada (*cron* o *logrotate*) o sincronización a almacenamiento en la nube para evitar saturación de disco.
+
+---
