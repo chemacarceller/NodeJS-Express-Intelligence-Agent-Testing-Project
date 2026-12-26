@@ -33,6 +33,8 @@ const MEDIUM_SIZE = process.env.MEDIUM_SIZE || 24
 const MEDIUM2ADVANCED = process.env.MEDIUM2ADVANCED || 128
 const ADVANCED_SIZE = process.env.ADVANCED_SIZE || 24
 
+const GRAPHICS_POOL = process.env.GRAPHICS_POOL?.toLowerCase().trim() === 'true';
+
 // Size of the array that internally stores expired sessions
 const EXPIREDSESSIONARRAYLENGTH = process.env.EXPIRED_SESSION_ARRAY_LENGTH || 99999;
 
@@ -135,7 +137,7 @@ class IAgentController {
 
         async #runChat(params) {
 
-        if (process.env.GRAPHICS_POOL === 'true') {
+        if (GRAPHICS_POOL === true) {
 
             const { model, messages, options = {}, stream, ...parameters } = params;
             
@@ -161,7 +163,7 @@ class IAgentController {
 
     async #runGenerate(params) {
 
-        if (process.env.GRAPHICS_POOL === 'true') {
+        if (GRAPHICS_POOL === true) {
 
             const { model, system, prompt, options = {}, stream, ...parameters } = params;
             
@@ -441,11 +443,9 @@ class IAgentController {
             this.GROQ[sessionId] = GROQ;
 
             // If we are not going to use GROQ, we will rely on LiteLLM (pool) or Ollama
-            if (GROQ == false) {
+            if (GROQ === false) {
 
-                const usePool = process.env.GRAPHICS_POOL === 'true';
-
-                if (usePool) {
+                if (GRAPHICS_POOL === true) {
 
                     if (!this.litellm) {
 
@@ -521,9 +521,7 @@ class IAgentController {
         try {
 
             // We block the dynamic creation of models if we are using the LiteLLM pool
-            if (process.env.GRAPHICS_POOL === 'true') {
-                throw new Error('Custom model creation is not supported when running in GRAPHICS_POOL (LiteLLM) mode.');
-            }
+            if (GRAPHICS_POOL === true) throw new Error('Custom model creation is not supported when running in GRAPHICS_POOL (LiteLLM) mode.');
 
             const { sessionId, modelName, from='', system='', parameters='' } = req.body;
 
@@ -690,27 +688,33 @@ class IAgentController {
         try {
 
             // We retrieve the conversation to which the message belongs
-            const { sessionId, message, type, promptWrapper, model='' } = req.body;
+            const { sessionId, message, type, promptWrapper, model = '' } = req.body;
 
             // sessionId, message, type (chat or generate) are mandatory
             // promptWrapper is mandatory if the type is generate
-            if (!sessionId)  throw new Error('The sessionId is required')
-            if (!message || message.trim() == '')  throw new Error("The message cannot be empty");
-            if (!type)  throw new Error("The type is required");
-            if ((type === 'generate') && (! promptWrapper))  throw new Error("The promptWrapper is required")
+            if (!sessionId) throw new Error('The sessionId is required');
+            if (!message || message.trim() === '') throw new Error('The message cannot be empty');
+            if (!type) throw new Error('The type is required');
+            if ((type === 'generate') && (!promptWrapper)) throw new Error('The promptWrapper is required');
 
             // We check if sessionId exist then indicate the session has activity otherwise we throw an error
             if (sessionId in this.activity) this.activity[sessionId] = true;
-            else throw new Error("Session activity record not found. Please initialize the agent first.");
+            else throw new Error('Session activity record not found. Please initialize the agent first.');
 
             // If the sessionId is in the list of expired sessions, we do not allow it to continue
-            if (this.expiredSessions.includes(sessionId)) throw new Error("Session has expired");
+            if (this.expiredSessions.includes(sessionId)) throw new Error('Session has expired');
+
+            // Ensure history array is always initialized before any array operations (unshift/push)
+            if (!this.history[sessionId]) this.history[sessionId] = [];
+
+            // Obtain Ollama config early so it is available across all context modes (including 'Medium')
+            const config = this.#detectOllamaConfig();
 
             // Storing the model to be used for sending this message, by default the model assigned to the conversation
             let theModel = this.model[sessionId];
 
             // If the function has been called with a model specified, that model will be used but only for sending this message
-            if (model != '') theModel = model;
+            if (model.trim() !== '') theModel = model;
 
             // If the operating mode is 'custom', the system prompt is injected.
             const systemPrompt = {
@@ -718,110 +722,63 @@ class IAgentController {
                 content: this.modelSystem[sessionId]
             };
 
-            // We add the systemPrompt as the first message if the model type is custom and we are chating
-            // Used for chatting, with the AI ​​taking on a specific role
-            // From the user's second message onwards, it would no longer be inserted, as it would have already been inserted previously.
-            if ( type === 'chat' &&  this.modelType[sessionId] === 'custom' &&  !isDeepStrictEqual(this.history[sessionId]?.[0], systemPrompt) ) {
+            // We add the systemPrompt as the first message if the model type is custom and we are chatting
+            if (type === 'chat' && this.modelType[sessionId] === 'custom' && !isDeepStrictEqual(this.history[sessionId][0], systemPrompt)) {
 
                 // If a system already existed at position 0, we overwrite it; otherwise, we insert it at the beginning
-                if (this.history[sessionId]?.[0]?.role === 'system') this.history[sessionId][0] = systemPrompt;
+                if (this.history[sessionId][0]?.role === 'system') this.history[sessionId][0] = systemPrompt;
                 else this.history[sessionId].unshift(systemPrompt);
 
                 const dataEntry = {
-                    "sessionId": sessionId,
-                    "action": type,
-                    "message": systemPrompt,
-                    "role": "system"
+                    sessionId,
+                    action: type,
+                    message: systemPrompt,
+                    role: 'system'
                 };
 
                 try {
-                    if (this.mode[sessionId] !== 'SimpleNoDB' && this.mode[sessionId] !== 'NormalNoDB') await this.insertDataEntry(dataEntry);
+                    await this.insertDataEntry(dataEntry);
                 } catch (error) {
                     const realDetail = error.cause ? error.cause.message : error.message;
                     console.error('Error modifying the AI_Data registry to add the system_prompt as first entry in MongoDB : ', realDetail);
                 }
             }
 
-            // Now it’s time to insert the user’s message
-            const dataEntry = {
-                "sessionId": sessionId,
-                "action": type,
-                "prompt_wrapper" : promptWrapper,
-                "message": message,
-                "role": "user"
-            };
-
+            // Append user message to in-memory history
+            this.history[sessionId].push({ role: 'user', content: message });
 
             let message2Ollama = [];
 
-            // Saves the history to the database and uses it in the conversation depending on the working mode
+            // Builds the prompt context depending on the working mode
             switch (this.mode[sessionId]) {
 
-                case 'ContextLess' : 
-
-                    if (!this.history[sessionId]) this.history[sessionId] = [];
-                    this.history[sessionId].push({ role: 'user', content: message }); 
-
+                case 'ContextLess':
                     message2Ollama = this.history[sessionId].slice(-1);
-
-                    try {
-
-                        await this.insertDataEntry(dataEntry);
-
-                    } catch (error) {
-
-                        const realDetail = error.cause ? error.cause.message : error.message;
-                        console.error('Error modifying the AI_Data registry to add the user entry in MongoDB (case SimpleDB) : ', realDetail);
-                    }
                     break;
 
-                case 'Basic' :
-
-                    // Messages are stored in a database, and a basic-level mechanism is applied to generate the history
-                    // The basic mechanism consists of sending only the last NASIC_SIZE messages from the user or assistant, plus an initial message if it is from the system.
-
-                    if (!this.history[sessionId]) this.history[sessionId] = [];
-                    this.history[sessionId].push({ role: 'user', content: message }); 
-
+                case 'Basic': {
                     // Check if the first message in history is a system prompt
                     const hasSystem = this.history[sessionId][0]?.role === 'system';
 
                     // If system exists, keep it first and append up to the last BASIC_SIZE messages (or all if fewer)
                     message2Ollama = hasSystem
-                    ? [this.history[sessionId][0], ...this.history[sessionId].slice(1).slice(-BASIC_SIZE)]
-                    : this.history[sessionId].slice(-BASIC_SIZE);
-
-                    try {
-
-                        await this.insertDataEntry(dataEntry);
-
-                    } catch (error) {
-
-                        const realDetail = error.cause ? error.cause.message : error.message;
-                        console.error('Error modifying the AI_Data registry to add the user entry in MongoDB (case Medium) : ', realDetail);
-                    }
+                        ? [this.history[sessionId][0], ...this.history[sessionId].slice(1).slice(-BASIC_SIZE)]
+                        : this.history[sessionId].slice(-BASIC_SIZE);
                     break;
+                }
 
-                case 'Medium' :
-
-                    if (!this.history[sessionId]) this.history[sessionId] = [];
-                    this.history[sessionId].push({ role: 'user', content: message }); 
-
-                    // If we exceed the maximum length for Medium mode, we switch to Advanced mode
-                    // Commented out until advanced mode is implemented
-                    //if (this.history[sessionId].length >= NORMAL2MEDIUM) this.mode[sessionId] = 'Medium';
-
+                case 'Medium':
                     message2Ollama = await this.#buildMediumContext(
                         sessionId,
                         async (messagesToSummarize, previousSummary) => {
 
                             const formatted = messagesToSummarize
-                            .map(m => `${m.role.toUpperCase()}: ${m.content}`)
-                            .join('\n');
+                                .map(m => `${m.role.toUpperCase()}: ${m.content}`)
+                                .join('\n');
 
                             const summaryPrompt = previousSummary
-                            ? `Resumen previo:\n${previousSummary}\n\nActualiza el resumen incorporando estos nuevos mensajes de forma breve y objetiva:\n${formatted}`
-                            : `Resume de forma breve y objetiva los siguientes mensajes manteniendo los datos importantes:\n${formatted}`;
+                                ? `Resumen previo:\n${previousSummary}\n\nActualiza el resumen incorporando estos nuevos mensajes de forma breve y objetiva:\n${formatted}`
+                                : `Resume de forma breve y objetiva los siguientes mensajes manteniendo los datos importantes:\n${formatted}`;
 
                             const res = await this.#runGenerate({
                                 model: theModel,
@@ -830,97 +787,56 @@ class IAgentController {
                                 stream: false,
                                 options: {
                                     num_ctx: config.num_ctx,
-                                    temperature: 0.2 
+                                    temperature: 0.2
                                 }
                             });
 
                             return res.response;
                         }
                     );
-
-
-                    try {
-
-                        await this.insertDataEntry(dataEntry);
-
-                    } catch (error) {
-
-                        const realDetail = error.cause ? error.cause.message : error.message;
-                        console.error('Error modifying the AI_Data registry to add the user entry in MongoDB (case Medium) : ', realDetail);
-                    }
                     break;
 
-                case 'Advanced' :
-                    // Messages are stored in a database, and an intermediate-level mechanism is applied to generate the history
-
-                    if (!this.history[sessionId]) this.history[sessionId] = [];
-                    this.history[sessionId].push({ role: 'user', content: message }); 
-
-
-
-
-
-
-
+                case 'Advanced':
                     // Here, message2Ollama should be obtained from the process that will be designed
-
-
-
-
-
-
-
-
-
-                    try {
-
-                        await this.insertDataEntry(dataEntry);
-
-                    } catch (error) {
-
-                        const realDetail = error.cause ? error.cause.message : error.message;
-                        console.error('Error modifying the AI_Data registry to add the user entry in MongoDB (case Advanced) : ', realDetail);
-                    }                            
                     break;
 
-                default: 
-                case 'Normal' :
-
-                    if (!this.history[sessionId]) this.history[sessionId] = [];
-                    this.history[sessionId].push({ role: 'user', content: message }); 
-
+                default:
+                case 'Normal':
                     message2Ollama = [...this.history[sessionId]];
 
                     // If we exceed the maximum length for Normal mode, we switch to Medium mode
                     if (this.history[sessionId].length >= NORMAL2MEDIUM) this.mode[sessionId] = 'Medium';
-
-                    try {
-
-                        await this.insertDataEntry(dataEntry);
-
-                    } catch (error) {
-
-                        const realDetail = error.cause ? error.cause.message : error.message;
-                        console.error('Error modifying the AI_Data registry to add the user entry in MongoDB (case normalDB) : ', realDetail);
-                    }
                     break;
+            }
+
+            // Persist user message to MongoDB
+            const dataEntry = {
+                sessionId,
+                action: type,
+                prompt_wrapper: promptWrapper,
+                message,
+                role: 'user'
+            };
+
+            try {
+                await this.insertDataEntry(dataEntry);
+            } catch (error) {
+                const realDetail = error.cause ? error.cause.message : error.message;
+                console.error(`Error modifying the AI_Data registry to add the user entry in MongoDB (mode: ${this.mode[sessionId]}) : `, realDetail);
             }
 
             // Saving the response from the request to Ollama, whether via the chat method or the generate method
             let responseOllama = null;
-            let textResponse = ""; 
+            let textResponse = '';
 
             // If we are not using GROQ
-            if (this.GROQ[sessionId] == false) {
+            if (!this.GROQ[sessionId]) {
 
-                // Ollama doesnt exits
-                if (!this.ollama) throw new Error("Ollama client is not initialized.");
+                // Ollama client is required unless we are running in GRAPHICS_POOL mode
+                if (!GRAPHICS_POOL && !this.ollama) throw new Error('Ollama client is not initialized.');
 
                 // Depending on type chat versus generate
                 if (type === 'chat') {
-
-                    // Getting num_ctx appropiate
-                    const config = this.#detectOllamaConfig();
 
                     // The request is made to ollama.chat
                     responseOllama = await this.#runChat({
@@ -930,104 +846,66 @@ class IAgentController {
                         stream: false,
                         options: {
                             num_ctx: config.num_ctx
-                        } 
+                        }
                     });
 
                     textResponse = responseOllama.message.content;
 
-                } else if (type==='generate') {
-
-
-
-
-                    
-
-
-                    // Here, the function that selects the graphics card to which the request should be sent must be called
-                    // The OLLAMA_URL and VRAM_GB environment variables must be set
-
-
-
-
-
-
-
-
-
-                    // Getting num_ctx appropiate
-                    const config = this.#detectOllamaConfig();
+                } else if (type === 'generate') {
 
                     // The request is made to ollama.generate
-                    // In this case, since only one message is being sent, the systemPrompt goes into the system parameter.
-                    const finalPrompt = promptWrapper?.trim() 
-                    ? promptWrapper.replace('{{message}}', message) 
-                    : message;
+                    const finalPrompt = promptWrapper?.trim()
+                        ? promptWrapper.replace('{{message}}', message)
+                        : message;
 
                     responseOllama = await this.#runGenerate({
                         model: theModel,
                         ...this.parameters[sessionId],
-                        system : this.modelSystem[sessionId],
-                        prompt: finalPrompt, 
+                        system: this.modelSystem[sessionId],
+                        prompt: finalPrompt,
                         stream: false,
                         options: {
                             num_ctx: config.num_ctx
-                        }                         
-                    }); 
+                        }
+                    });
 
-                    textResponse = responseOllama.response.trim(); 
+                    textResponse = responseOllama.response.trim();
+
+                } else {
+                    throw new Error('The type field is wrong');
                 }
-                else  throw new Error("The type field is wrong");
-            }
-            else {
-
-
-
-
-
-
-                // The GROQ code for making a request to the selected model would go here   ToDo
-
-
-                
-
-
-
-
+            } else {
+                // The GROQ code for making a request to the selected model would go here ToDo
             }
 
             // this.history maintains the entire history, regardless of the mode used to send messages to the AI
-            this.history[sessionId].push({ role: 'assistant', content: textResponse }); 
+            this.history[sessionId].push({ role: 'assistant', content: textResponse });
 
-            // All modes also stores info in DB
-            const dataEntryAssintant = {
-                "sessionId": sessionId,
-                "action": type,
-                "message": textResponse,
-                "role": "assistant"
+            // Store assistant response in DB
+            const dataEntryAssistant = {
+                sessionId,
+                action: type,
+                message: textResponse,
+                role: 'assistant'
             };
 
             try {
-
-                await this.insertDataEntry(dataEntryAssintant);
-
+                await this.insertDataEntry(dataEntryAssistant);
             } catch (error) {
-
                 const realDetail = error.cause ? error.cause.message : error.message;
                 console.error('Error modifying the AI_Data registry to add the AI entry in MongoDB : ', realDetail);
             }
 
             // Respond to the HTTP client to close the request
-            return res.status(200).json({ 
-                success: true, 
-                message: "Message sent successfully",
+            return res.status(200).json({
+                success: true,
+                message: 'Message sent successfully',
                 history: this.history[sessionId],
                 answer: textResponse
             });
 
         } catch (error) {
 
-            // If a message is generated, we send the data along with a 500 error code, including the error and details.
-            // We also set success to false. Since it is a 500 error, response.ok will be false.
             const realDetail = error.cause ? error.cause.message : error.message;
 
             return res.status(500).json({
