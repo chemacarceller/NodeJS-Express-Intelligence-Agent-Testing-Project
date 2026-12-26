@@ -209,6 +209,7 @@ All wrapper methods catch low-level errors from `this.iAgentService`, unwrapping
 
 ---
 
+# Global Architecture of the AI ​​Agent System (Gateway + Core)
 ### 1. System Architecture Overview
 The system is designed as a **two-tier distributed architecture** that decouples public HTTP/client traffic from intensive Large Language Model (LLM) inference, in-memory session state management, and database persistence:
 
