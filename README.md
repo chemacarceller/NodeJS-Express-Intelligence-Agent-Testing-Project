@@ -320,8 +320,6 @@ describe('IAgentController - Definitive Unit Test Suite', () => {
 
 ---
 
-## 🇬🇧 ENGLISH VERSION
-
 ### 1. System Architecture Overview
 The system is designed as a **two-tier distributed architecture** that decouples public HTTP/client traffic from intensive Large Language Model (LLM) inference, in-memory session state management, and database persistence:
 
@@ -499,62 +497,11 @@ EXPIRED_SESSION_ARRAY_LENGTH=99999
 * **Network Isolation:** Port `PORT_IAGENT` (`4500`) must remain private (internal Docker network, VPC, or localhost) so only `ApiIAgentController` can reach it.
 * **Disk Log Rotation (`../../logs`):** Every closed session writes a JSON `.txt` archive of its `AI_Data` records. Schedule a periodic cleanup job (*cron* / *logrotate*) or cloud storage upload to prevent disk exhaustion.
 
-    it('initAgent() debe inicializar una sesión válida y crear su timer', async () => {
-        const { req, res } = createMockHttp({ mode: 'Normal', appName: 'TestApp' });
-        await controller.initAgent(req, res);
-
-        assert.equal(res.statusCode, 200);
-        assert.equal(res.body.success, true);
-        assert.ok(res.body.sessionId);
-        assert.equal(controller.activity[res.body.sessionId], true);
-        assert.equal(controller.timers.has(res.body.sessionId), true);
-    });
-
-    it('fixModelSystem() debe cambiar modelType a custom y manejar campos null en BD', async () => {
-        const { req, res } = createMockHttp({
-            sessionId: 'sess-1',
-            system: 'Eres un experto en Node.js',
-            parameters: { temperature: 0.3 }
-        });
-        await controller.fixModelSystem(req, res);
-
-        assert.equal(res.statusCode, 200);
-        assert.equal(controller.modelType['sess-1'], 'custom');
-        assert.equal(controller.iAgentService.updateConfigEntry.mock.callCount(), 1);
-    });
-
-    it('sendMessage() debe inyectar systemPrompt en modo custom y persistir en BD', async () => {
-        controller.modelType['sess-1'] = 'custom';
-        controller.modelSystem['sess-1'] = 'Responde breve.';
-
-        const { req, res } = createMockHttp({
-            sessionId: 'sess-1',
-            message: 'Hola',
-            type: 'chat'
-        });
-        await controller.sendMessage(req, res);
-
-        assert.equal(res.statusCode, 200);
-        assert.equal(res.body.answer, 'Respuesta chat');
-        assert.equal(controller.history['sess-1'][0].role, 'system');
-        assert.equal(controller.iAgentService.insertDataEntry.mock.callCount(), 3);
-    });
-
-    it('closureNotify() debe limpiar toda la memoria incluyendo GROQ y cerrar sesión', async () => {
-        const { req, res } = createMockHttp({ activeSessionIds: ['sess-1'] });
-        await controller.closureNotify(req, res);
-
-        assert.equal(res.statusCode, 204);
-        assert.equal(controller.GROQ['sess-1'], undefined);
-        assert.equal(controller.history['sess-1'], undefined);
-        assert.equal(controller.expiredSessions.includes('sess-1'), true);
-    });
-});
 ```
 
 
-
 ==================================================================================================
+
 
 
 # Documentación Técnica Definitiva: `IAgentController` (Módulo Core del Agente IA - Español)
@@ -831,8 +778,6 @@ describe('IAgentController - Suite Definitiva de Pruebas Unitarias', () => {
 > **Stack:** Node.js, HTTP/REST, Ollama / LiteLLM Pool, MongoDB
 
 ---
-
-## 🇪🇸 VERSIÓN EN ESPAÑOL
 
 ### 1. Visión General de la Arquitectura
 El sistema está diseñado bajo una **arquitectura distribuida de dos niveles** que desacopla la exposición pública hacia el navegador/cliente web de la ejecución intensiva de modelos de lenguaje (LLM), la gestión de memoria de sesiones y la persistencia en base de datos:
