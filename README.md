@@ -1,240 +1,217 @@
 # NodeJS-Express-Intelligence-Agent-Testing-Project
 
-# Technical Documentation: `IAgentController` (Core AI Agent Module - English)
+# Complete Technical Documentation: `IAgentController` (Core AI Agent Module - English)
 
 ## 1. Overview
-`IAgentController` (exported as a **Singleton** instance) serves as the core processing engine of the private Artificial Intelligence microservice (`PRIVATE_AGENT_URL`). Unlike the gateway controller (`ApiIAgentController`), this module maintains in-memory session state, enforces unconditional MongoDB persistence via `iAgentService`, orchestrates dynamic context window strategies, and executes inference against local (**Ollama**) or remote (**GROQ**) LLM engines.
+`IAgentController` (exported as a **Singleton** instance) is the core processing engine of the private Artificial Intelligence microservice (`PRIVATE_AGENT_URL`). Unlike the gateway controller (`ApiIAgentController`), this module manages the entire in-memory lifecycle of active sessions, schedules inactivity timers (`this.timers`), routes inference requests to either a local **Ollama** server or a GPU pool via **LiteLLM** (`GRAPHICS_POOL`), performs iterative conversation summarization, and unconditionally persists all session data to MongoDB (`AI_Config` and `AI_Data`) via `iAgentService`.
 
 ### Key Responsibilities
-* **Session State & Lifecycle Management:** Tracks session activity (`this.activity`), enforces expiration policies (`this.expiredSessions`), safely initializes conversation arrays (`this.history`), and retains full interaction histories.
-* **Dynamic Context Window Management:** Supports multiple memory strategies (`ContextLess`, `Basic`, `Medium`, `Advanced`, `Normal`) featuring automatic mode escalation (`NORMAL2MEDIUM`) and iterative LLM-based summarization.
-* **Multi-Mode Inference (`chat` vs `generate`):** Injects *System Prompts* for custom models (`custom`), interpolates prompt templates (`promptWrapper`), and eagerly resolves context window configuration (`num_ctx`) at the start of every request.
-* **Concurrency-Safe Session Closure (Mutex):** Implements a Promise-based sequential execution queue (`#queue`) inside `closureNotify` to eliminate race conditions.
-* **Persistence Abstraction Layer (DAO Wrappers):** Standardized wrapper methods for CRUD operations against MongoDB data and configuration collections. All operating modes persist unconditionally to the database.
+* **Session & LLM Client Initialization (`initAgent`):** Generates cryptographically secure session IDs (`crypto.randomUUID`), lazily instantiates `Ollama` or `OpenAI` clients (pointing to the **LiteLLM** proxy when `GRAPHICS_POOL === true`), registers inactivity timeouts, and creates initial `AI_Config` records.
+* **Custom Model Management (`createCustomModel` & `fixModelSystem`):** Creates derived models in Ollama (`ollama.create`, explicitly disabled in `GRAPHICS_POOL` mode) and dynamically configures in-memory *System Prompts* and model hyperparameters (`custom`).
+* **Dynamic Context Window Management (`sendMessage`):** Supports `ContextLess`, `Basic`, `Medium` (progressive summarization via `#buildMediumContext`), `Advanced`, and `Normal` (automatic escalation at `NORMAL2MEDIUM`). Every mode persists all interactions to MongoDB.
+* **Expiration Handling, File Log Exporting & Concurrency (`#executeAction` & `closureNotify`):** Cleans up session memory upon timeout or explicit user closure, exports conversation logs to `../../logs/<sessionId>.txt`, and serializes concurrent closure requests through a Promise-based **Mutex** queue (`#queue`).
 
 ---
 
-## 2. Internal State & Class Properties
+## 2. Environment Variables & Configuration
 
-`IAgentController` operates over session-indexed state maps (`Record<sessionId, T>`):
+| `.env` Variable | Default Value | Type | Description |
+| :--- | :--- | :--- | :--- |
+| `HOST_OLLAMA` | `'127.0.0.1'` | `string` | Hostname or IP address of the local Ollama server. |
+| `PORT_OLLAMA` | `'11434'` | `string` | Port of the local Ollama server. |
+| `OLLAMA_VRAM_GB` | `4` | `number` | Available GPU VRAM in GB; determines `num_ctx` (`<=4` -> `2048`, `<=8` -> `4096`, `>8` -> `16384`). |
+| `DEFAULT_MODEL` | `'llama3.2:latest'` | `string` | Default LLM model assigned when none is specified in `initAgent`. |
+| `TIMEOUT` | `999999` | `number` | Milliseconds interval for the session inactivity verification timer. |
+| `BASIC_SIZE` | `32` | `number` | Maximum number of recent messages forwarded in `Basic` mode. |
+| `NORMAL2MEDIUM` | `48` | `number` | History length threshold triggering automatic upgrade from `Normal` to `Medium` mode. |
+| `MEDIUM_SIZE` | `24` | `number` | Active un-summarized message threshold triggering progressive summarization in `Medium` mode. |
+| `MEDIUM2ADVANCED` | `128` | `number` | Threshold reserved for upgrading from `Medium` to `Advanced` mode. |
+| `ADVANCED_SIZE` | `24` | `number` | Context window size reserved for `Advanced` mode. |
+| `GRAPHICS_POOL` | `false` | `boolean` | Parsed via `?.toLowerCase().trim() === 'true'`. When `true`, routes inference to the LiteLLM GPU pool instead of local Ollama. |
+| `LITELLM_URL` | `'http://localhost:4000/v1'` | `string` | Base URL of the OpenAI-compatible LiteLLM proxy when `GRAPHICS_POOL === true`. |
+| `LITELLM_MASTER_KEY` | `''` | `string` | Authentication key for the LiteLLM proxy. |
+| `EXPIRED_SESSION_ARRAY_LENGTH` | `99999` | `number` | Maximum circular (FIFO) buffer size for `this.expiredSessions`. |
+
+---
+
+## 3. Internal Instance State (`constructor`)
+
+All session maps are indexed by `sessionId`, and all public/database methods are bound (`bind(this)`) inside the constructor to preserve `this` context when passed as Express route handlers:
 
 | Property | Type | Description |
 | :--- | :--- | :--- |
-| `activity` | `Record<string, boolean>` | Activity registry per session. Set to `true` on message activity and `false` upon closure. |
-| `expiredSessions` | `Array<string>` | List of session IDs terminated due to inactivity or explicit user closure. |
-| `history` | `Record<string, Array<Message>>` | Complete conversation message log (`{ role, content }`). |
-| `mode` | `Record<string, string>` | Active context management mode (`ContextLess`, `Basic`, `Medium`, `Advanced`, `Normal`). |
-| `model` | `Record<string, string>` | Default LLM model identifier assigned to the session. |
-| `modelType` | `Record<string, string>` | Model classification (`'custom'` or base). When `'custom'`, enforces *System Prompt* injection. |
-| `modelSystem` | `Record<string, string>` | System instructions (*System Prompt*) bound to the session. |
-| `parameters` | `Record<string, object>` | Inference hyperparameters (e.g., `temperature`, `top_p`). |
-| `GROQ` | `Record<string, boolean>` | Boolean flag determining whether Ollama (`false`) or GROQ (`true`) handles inference. |
-| `ollama` | `OllamaClient` | Initialized Ollama SDK client instance. |
-| `iAgentService` | `IAgentService` | Underlying database access service (MongoDB). |
-| `#queue` | `Promise<void>` | Private field acting as a sequential Mutex pointer for closure jobs. |
+| `iAgentService` | `IAgentService` | DAO service managing MongoDB collections `AI_Config` and `AI_Data`. |
+| `ollama` | `Ollama \| null` | Official Ollama SDK client instance (used when `GRAPHICS_POOL === false`). |
+| `litellm` | `OpenAI \| undefined` | OpenAI SDK client pointing to `LITELLM_URL` (used when `GRAPHICS_POOL === true`). |
+| `initialModel` | `string` | Copy of `default_model` loaded from `.env`. |
+| `model` | `Record<string, string>` | Active LLM model assigned to each `sessionId`. |
+| `modelType` | `Record<string, string>` | `'default'` (no *System Prompt*) or `'custom'` (injects `modelSystem[sessionId]`). |
+| `modelSystem` | `Record<string, string>` | *System Prompt* text configured for the session. |
+| `parameters` | `Record<string, object>` | Model inference hyperparameters (e.g., `temperature`, `top_p`). |
+| `history` | `Record<string, Array<Message>>` | Complete conversation history (`{ role, content }`). |
+| `mode` | `Record<string, string>` | Context window mode (`ContextLess`, `Normal`, `Basic`, `Medium`, `Advanced`). |
+| `resum` | `Record<string, { text: string, count: number }>` | Incremental summary state for `Medium` mode (`text`: accumulated summary; `count`: already summarized message count). |
+| `activity` | `Record<string, boolean>` | Session activity flag (`true` if active during current window, `false` pending termination). |
+| `timers` | `Map<string, Timeout>` | Active `unref()`'d timers mapped by `sessionId`. |
+| `expiredSessions` | `Array<string>` | Circular array of closed/expired session IDs. |
+| `GROQ` | `Record<string, boolean>` | Flag indicating whether the session uses GROQ (`true`) or Ollama/LiteLLM (`false`). |
+| `#queue` | `Promise<void>` | Private sequential queue pointer (**Mutex**) serializing `closureNotify`. |
 
 ---
 
-## 3. Sequence Diagrams (Mermaid)
+## 4. Sequence Diagrams (Mermaid)
 
-### 3.1. `sendMessage` Flow (Validation, Context Building, Inference & Persistence)
+### 4.1. End-to-End Lifecycle: Initialization, Configuration, Messaging & Inference
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Gateway as ApiIAgentController
+    participant Client as ApiIAgentController
     participant Core as IAgentController
-    participant DB as iAgentService (MongoDB)
-    participant Ollama as LLM Engine (Ollama)
+    participant DB as MongoDB (iAgentService)
+    participant LLM as Ollama / LiteLLM Pool
 
-    Gateway->>Core: POST /send-message { sessionId, message, type, promptWrapper, model }
-    Core->>Core: Validate mandatory fields, session activity & expiration
-    Core->>Core: Initialize history[sessionId] = [] if missing & resolve config = #detectOllamaConfig()
-    
-    opt type === 'chat' && modelType === 'custom'
-        Core->>Core: Inject/update systemPrompt at history[sessionId][0]
-        Core->>DB: insertDataEntry(systemPrompt)
+    Client->>Core: POST /init-agent { mode, appName, GROQ, model }
+    Core->>Core: Generate sessionId (timestamp + randomUUID) & start #timeoutActivate()
+    alt GRAPHICS_POOL === true
+        Core->>Core: Instantiate this.litellm (OpenAI SDK -> LITELLM_URL)
+    else GRAPHICS_POOL === false
+        Core->>Core: Instantiate this.ollama (Ollama SDK -> OLLAMA_URL)
+    end
+    Core->>DB: insertConfigEntry({ sessionId, action: ['initAgent'], appName })
+    Core-->>Client: 200 OK { success: true, sessionId }
+
+    opt Custom System Prompt Configuration
+        Client->>Core: POST /fix-model-system { sessionId, system, parameters }
+        Core->>Core: modelType[sessionId] = 'custom', update modelSystem & parameters
+        Core->>DB: updateConfigEntry(AI_Config)
+        Core-->>Client: 200 OK { success: true }
     end
 
-    Core->>Core: history[sessionId].push({ role: 'user', content: message })
-
-    Note over Core: Build message2Ollama according to this.mode[sessionId]
-    alt Mode 'Medium'
-        Core->>Core: #buildMediumContext()
-        Core->>Ollama: #runGenerate() with config.num_ctx -> Summarize older messages
-        Ollama-->>Core: Condensed summary
-    else Mode 'Normal'
-        Core->>Core: Copy full history & check NORMAL2MEDIUM threshold
-    else Mode 'Basic' / 'ContextLess'
-        Core->>Core: Slice last BASIC_SIZE messages (preserving system) or latest message only
-    end
-
+    Client->>Core: POST /send-message { sessionId, message, type, promptWrapper, model }
+    Core->>Core: Validate activity, expiration, history[sessionId] & config = #detectOllamaConfig()
     Core->>DB: insertDataEntry(userMessage)
+    Core->>LLM: #runChat() or #runGenerate() (via Ollama or LiteLLM based on GRAPHICS_POOL)
+    LLM-->>Core: Generated response
+    Core->>DB: insertDataEntry(assistantMessage)
+    Core-->>Client: 200 OK { success: true, history, answer }
+```
 
-    alt !GROQ[sessionId]
-        alt type === 'chat'
-            Core->>Ollama: #runChat({ model, messages: message2Ollama, options: { num_ctx } })
-            Ollama-->>Core: responseOllama.message.content
-        else type === 'generate'
-            Core->>Core: Interpolate {{message}} in promptWrapper
-            Core->>Ollama: #runGenerate({ model, system, prompt, options: { num_ctx } })
-            Ollama-->>Core: responseOllama.response
+### 4.2. Inactivity Timer & Cleanup (`#timeoutActivate` & `#executeAction`)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Timer as Node.js Event Loop (unref)
+    participant Core as IAgentController
+    participant DB as MongoDB (iAgentService)
+    participant FS as File System (../../logs)
+
+    Note over Core: Session initialized: activity[id] = true
+    Timer->>Core: TIMEOUT ms elapses -> #executeAction(id)
+    alt activity[id] === true (Activity detected during window)
+        Core->>Core: activity[id] = false
+        Core->>Core: Reschedule #timeoutActivate(id, TIMEOUT)
+    else activity[id] === false (Confirmed inactivity or closureNotify)
+        Core->>Core: Purge session memory (delete model, history, mode, resum, activity...)
+        Core->>Core: Push id to expiredSessions (FIFO max EXPIREDSESSIONARRAYLENGTH)
+        Core->>DB: updateConfigEntry(enabled: false, finish_date: new Date())
+        Core->>DB: selectAllDataEntry('all', ['sessionId'], [id])
+        DB-->>Core: sessionDocs
+        opt sessionDocs.length > 0
+            Core->>FS: fs.writeFile('../../logs/<id>.txt', JSON.stringify(sessionDocs))
         end
     end
-
-    Core->>Core: history[sessionId].push({ role: 'assistant', content: textResponse })
-    Core->>DB: insertDataEntry(assistantMessage)
-    Core-->>Gateway: 200 OK { success: true, history, answer }
-```
-
-### 3.2. Sequential Queue (Mutex) in `closureNotify`
-Demonstrates how `#queue` serializes concurrent closure HTTP requests to prevent race conditions and isolate individual failures.
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant Req1 as Closure Request 1 [sess-A]
-    participant Req2 as Closure Request 2 [sess-B]
-    participant Core as IAgentController (#queue)
-
-    Note over Core: Initial state: #queue = Promise.resolve()
-
-    Req1->>Core: POST /closure-notify ["sess-A"]
-    Core->>Core: task1 = #queue.then(...)
-    Core->>Core: #queue = task1.catch(() => {})
-    
-    Req2->>Core: POST /closure-notify ["sess-B"] (Arrives concurrently)
-    Core->>Core: task2 = task1.then(...) (Waits for task1)
-    Core->>Core: #queue = task2.catch(() => {})
-
-    Core->>Core: Execute #executeAction("sess-A", "Closed by the user")
-    Core-->>Req1: 204 No Content
-
-    Note over Core: task1 settles -> task2 unblocks automatically
-    Core->>Core: Execute #executeAction("sess-B", "Closed by the user")
-    Core-->>Req2: 204 No Content
 ```
 
 ---
 
-## 4. Detailed HTTP Methods Reference
+## 5. Private Methods (`#`)
 
-### 4.1. `sendMessage(req, res)`
-Processes a conversational turn or single-shot generation, manages context memory, and persists all interaction entries to MongoDB.
-
-#### Input Validations (`req.body`)
-1. `sessionId`: Mandatory. Throws `The sessionId is required`.
-2. `message`: Mandatory and non-empty (`trim() !== ''`). Throws `The message cannot be empty`.
-3. `type`: Mandatory (`'chat'` or `'generate'`). Throws `The type is required`.
-4. `promptWrapper`: Mandatory only when `type === 'generate'`. Throws `The promptWrapper is required`.
-5. `model`: Optional (defaults to `''`). When `model.trim() !== ''`, temporarily overrides `this.model[sessionId]` **for this single request only**.
-
-#### Lifecycle Validations & Safe Initialization
-* **Session Existence:** If `!(sessionId in this.activity)`, throws `Session activity record not found. Please initialize the agent first.`. Otherwise sets `this.activity[sessionId] = true`.
-* **Expiration Check:** If `this.expiredSessions.includes(sessionId)`, throws `Session has expired`.
-* **Eager Initialization:** Guarantees `if (!this.history[sessionId]) this.history[sessionId] = [];` and resolves `const config = this.#detectOllamaConfig();` prior to any history array mutation or context summarization.
-
-#### Context Management Modes (`this.mode[sessionId]`)
-*All modes unconditionally persist system, user, and assistant messages to MongoDB via `this.insertDataEntry()`.*
-
-* **`ContextLess`:** Forwards only the latest user message (`slice(-1)`), discarding prior conversation turns.
-* **`Basic`:** Forwards the last `BASIC_SIZE` messages. If index `0` holds a `system` message, it is always preserved as the first element.
-* **`Medium`:** Invokes private method `#buildMediumContext`, supplying an async summarizer callback that calls `#runGenerate` with `temperature: 0.2` and `num_ctx: config.num_ctx` to progressively condense older messages.
-* **`Advanced`:** *(Work in Progress / Placeholder)* Appends to history and persists to DB; advanced context extraction logic is pending implementation.
-* **`Normal` (and `default`):** Forwards the entire history (`[...this.history[sessionId]]`). When `this.history[sessionId].length >= NORMAL2MEDIUM`, automatically upgrades `this.mode[sessionId] = 'Medium'` for subsequent turns.
-
-#### Inference Execution
-* **Chat (`type === 'chat'`):** Calls `this.#runChat` with `message2Ollama` and `num_ctx: config.num_ctx`.
-* **Generate (`type === 'generate'`):** Replaces the `{{message}}` placeholder inside `promptWrapper` with the user message, passes `this.modelSystem[sessionId]` via the `system` parameter, and invokes `this.#runGenerate`.
-* **GROQ (`Boolean(this.GROQ[sessionId]) === true`):** *(Pending implementation - `ToDo`)*.
-
-#### HTTP Responses
-* **`200 OK`:**
-  ```json
-  {
-    "success": true,
-    "message": "Message sent successfully",
-    "history": [
-      { "role": "user", "content": "Hello" },
-      { "role": "assistant", "content": "Hi! How can I help you?" }
-    ],
-    "answer": "Hi! How can I help you?"
-  }
-  ```
-* **`500 Internal Server Error`:**
-  ```json
-  {
-    "success": false,
-    "error": "Error in Intelligence Agent Module Failed to send the message",
-    "details": "..."
-  }
-  ```
-
----
-
-### 4.2. `expiredSessionConsult(req, res)`
-Checks whether a session has been flagged as expired due to inactivity.
-
-* **Request Body (`req.body`):** `{ sessionId: string }` (mandatory).
-* **Expired Session Response (`200 OK`):**
-  ```json
-  {
-    "success": true,
-    "status": "expired",
-    "msg": "A lack of activity has been detected and the session has been closed; you must start over."
-  }
-  ```
-* **Active Session Response (`200 OK`):**
-  ```json
-  {
-    "success": true,
-    "msg": "",
-    "status": "active"
-  }
-  ```
-
----
-
-### 4.3. `closureNotify(req, res)`
-Executes permanent termination for an array of session IDs using a sequential execution queue (**Mutex**) to prevent race conditions.
-
-* **Request Body (`req.body`):** `{ activeSessionIds: Array<string> }` (mandatory).
-* **Concurrency Mechanism (`#queue`):**
-  * Chains each incoming job onto `this.#queue = this.#queue.then(...)`.
-  * Attaches `.catch(() => {})` when updating `#queue` to ensure a rejected task never poisons the global queue chain for subsequent requests.
-  * Iterates sequentially through `activeSessionIds`, sets `this.activity[sessionId] = false`, and awaits `this.#executeAction(sessionId, 'Closed by the user')`.
-  * Collects per-session errors into `failedSessions` so all sessions are attempted before throwing an aggregated error.
-* **HTTP Responses:** `204 No Content` on full success, or `500 Internal Server Error` if one or more sessions fail.
-
----
-
-## 5. Persistence Methods (Database Wrappers)
-
-All database helper methods delegate execution to `this.iAgentService`, unwrapping root causes (`error.cause?.message || error.message`) and rethrowing standardized errors:
-
-| Method | Parameters | Description |
+| Private Method | Signature | Detailed Description |
 | :--- | :--- | :--- |
-| `insertDataEntry(dataEntry)` | `dataEntry: object` | Inserts an interaction record (system, user, or assistant message) into the data collection. |
-| `insertConfigEntry(configEntry)` | `configEntry: object` | Inserts a new session or model configuration entry. |
-| `updateConfigEntry(fields, values, conditionsFields, conditionsValues)` | `Array, Array, Array, Array` | Updates specific configuration fields matching the given filter conditions. |
-| `selectOneConfigEntry(field, conditionsFields, conditionsValues)` | `string, Array, Array` | Queries a single configuration document/field. |
-| `selectAllConfigEntry(field, conditionsFields, conditionsValues, sort)` | `string, Array, Array, object` | Queries multiple configuration records with optional sorting (`sort`). |
-| `selectOneDataEntry(field, conditionsFields, conditionsValues)` | `string, Array, Array` | Queries a single history/data record. |
-| `selectAllDataEntry(field, conditionsFields, conditionsValues, sort)` | `string, Array, Array, object` | Queries multiple history/data records with optional sorting (`sort`). |
+| `#runChat` | `async (params)` | Abstracts conversational inference. When `GRAPHICS_POOL === true`, maps `params` to OpenAI format (`this.litellm.chat.completions.create`) forwarding `extra_body: { options }`. Otherwise delegates directly to `this.ollama.chat(params)`. |
+| `#runGenerate` | `async (params)` | Abstracts single-shot completion inference. When `GRAPHICS_POOL === true`, wraps `system` and `prompt` into a two-item `messages` array and calls `this.litellm.chat.completions.create`. Otherwise calls `this.ollama.generate(params)`. |
+| `#executeAction` | `async (id, reason)` | Executes timeout/closure cleanup. If `this.activity[id] === true`, resets it to `false` and schedules another timeout cycle (two-step grace mechanism). If `false`, deletes all in-memory session properties, appends `id` to `expiredSessions`, marks `enabled: false` in `AI_Config`, and exports all `AI_Data` records to `../../logs/<safeId>.txt`. |
+| `#detectOllamaConfig` | `()` | Computes `num_ctx` based on `VRAM_GB`: `<= 4` returns `{ num_ctx: 2048 }`, `<= 8` returns `{ num_ctx: 4096 }`, and `> 8` returns `{ num_ctx: 16384 }`. |
+| `#timeoutActivate` | `(id, timeMs)` | Registers a `setTimeout` calling `#executeAction(id)` if none exists in `this.timers` and invokes `.unref()` so timers never prevent Node.js from exiting cleanly. |
+| `#timeoutCancel` | `(id)` | Clears and removes the timer associated with `id` from `this.timers`. |
+| `#buildMediumContext` | `async (sessionId, summarizeFn)` | Implements progressive history compaction. Once active un-summarized messages reach `MEDIUM_SIZE`, retains the most recent `Math.floor(MEDIUM_SIZE / 2)` messages, summarizes older ones via `summarizeFn` (incorporating `this.resum[sessionId].text`), and injects the summary wrapped in `<conversation_summary>...</conversation_summary>`. |
 
 ---
 
-## 6. Pending Implementations (`ToDo`)
+## 6. Public HTTP Endpoints Reference
 
-* **`Advanced` Context Mode (`case 'Advanced':`):** Implement context extraction/selection logic for `message2Ollama`.
-* **Dynamic GPU Selection (`type === 'generate'`):** Configure `OLLAMA_URL` and `VRAM_GB` environment variables based on target GPU selection.
-* **GROQ Integration:** Implement the `else` branch in `sendMessage` when `this.GROQ[sessionId]` evaluates to `true`.
+### 6.1. `initAgent(req, res)`
+Initializes a new AI agent session, instantiates the target LLM client, and records the session in MongoDB.
+
+* **Request Body (`req.body`):**
+  * `mode` (`string`, **mandatory**): `'ContextLess'`, `'Normal'`, `'Basic'`, `'Medium'`, or `'Advanced'`.
+  * `appName` (`string`, **mandatory**): Client application identifier.
+  * `GROQ` (`boolean`, optional, default `false`): Enables GROQ mode.
+  * `model` (`string`, optional, default `DEFAULT_MODEL`): Initial session model.
+* **Important Note on `GRAPHICS_POOL`:** When `GRAPHICS_POOL === true` and `GROQ === false`, `this.litellm` is instantiated while `this.ollama` remains `null`. *(In the current source code, the final guard `if ((this.ollama == null) && (GROQ == false))` would throw when `GRAPHICS_POOL === true`; update it to `if (!GRAPHICS_POOL && (this.ollama == null) && (GROQ == false))` so LiteLLM initialization succeeds cleanly).*
+* **Response `200 OK`:** `{ success: true, sessionId: "<timestamp>-<uuid>", message: "Agent initialized successfully" }`.
+
+### 6.2. `createCustomModel(req, res)`
+Creates a custom derived model in Ollama via `ollama.create` and binds it to the active session.
+
+* **Restriction:** When `GRAPHICS_POOL === true`, immediately throws `Custom model creation is not supported when running in GRAPHICS_POOL (LiteLLM) mode.`.
+* **Request Body (`req.body`):** `sessionId` (**mandatory**), `modelName` (**mandatory**), `from` (optional, default `default_model`), `system` (optional), `parameters` (optional).
+* **Persistence:** Updates `modelName`, `from`, `system_prompt`, `parameters`, `action` (appends `'createCustomModel'`), and `update_dates` in `AI_Config`.
+* **Response `200 OK`:** `{ success: true, message: "Model created successfully." }`.
+
+### 6.3. `fixModelSystem(req, res)`
+Configures an in-memory *System Prompt* and/or model hyperparameters without creating a physical Ollama model, setting `this.modelType[sessionId] = 'custom'`.
+
+* **Request Body (`req.body`):** `sessionId` (**mandatory**), `system` (optional, default `''`), `parameters` (optional, default `{}`).
+* **Write Optimization:** Compares `this.modelSystem[sessionId] !== system` and `JSON.stringify(this.parameters[sessionId]) !== JSON.stringify(parameters)`. Writes to MongoDB (`AI_Config`) only if changes occurred (`fixModelChanged === true`).
+* **Response `200 OK`:** `{ success: true, message: "Model fixed successfully." }`.
+
+### 6.4. `sendMessage(req, res)`
+Processes a conversational turn (`type: 'chat'`) or single-shot generation (`type: 'generate'`).
+
+* **Request Body (`req.body`):** `sessionId` (**mandatory**), `message` (**mandatory**, non-empty), `type` (**mandatory**: `'chat'` | `'generate'`), `promptWrapper` (**mandatory** when `type === 'generate'`), `model` (optional, overrides model for this single request only).
+* **Execution Flow:**
+  1. Sets `this.activity[sessionId] = true`, verifies the session is not in `this.expiredSessions`, initializes `this.history[sessionId] = []` if needed, and resolves `config = this.#detectOllamaConfig()`.
+  2. When `type === 'chat'` and `this.modelType[sessionId] === 'custom'`, ensures `systemPrompt` is placed at `this.history[sessionId][0]` and persists it to `AI_Data`.
+  3. Builds `message2Ollama` according to `this.mode[sessionId]` (`ContextLess`, `Basic`, `Medium`, `Advanced`, `Normal` with `NORMAL2MEDIUM` escalation) and persists the user message to `AI_Data`.
+  4. Validates `if (!GRAPHICS_POOL && !this.ollama)` and executes `this.#runChat` or `this.#runGenerate` (interpolating `{{message}}` inside `promptWrapper`).
+  5. Appends the assistant response to `this.history[sessionId]` and persists it to `AI_Data`.
+* **Response `200 OK`:** `{ success: true, message: "Message sent successfully", history: [...], answer: "..." }`.
+
+### 6.5. `expiredSessionConsult(req, res)`
+Checks whether a `sessionId` exists in `this.expiredSessions`.
+
+* **Request Body (`req.body`):** `sessionId` (**mandatory**).
+* **Response `200 OK`:** `{ success: true, status: "expired" | "active", msg: "..." }`.
+
+### 6.6. `closureNotify(req, res)`
+Permanently closes an array of sessions sequentially via the `#queue` **Mutex**.
+
+* **Request Body (`req.body`):** `activeSessionIds` (`Array<string>`, **mandatory**).
+* **Behavior:** Chains jobs onto `this.#queue = task.catch(() => {})` to prevent queue poisoning on errors, sets `this.activity[sessionId] = false`, and awaits `this.#executeAction(sessionId, 'Closed by the user')` for each ID.
+* **Responses:** `204 No Content` when all sessions close cleanly, or `500 Internal Server Error` listing failed sessions.
 
 ---
 
-## 7. Unit Tests (`node:test`)
+## 7. Database Wrapper Methods (MongoDB)
 
-Because `IAgentController` is exported as a Singleton (`module.exports = new IAgentController()`), tests hydrate the instance state in `beforeEach` and mock `iAgentService` along with internal methods.
+All wrapper methods catch low-level errors from `this.iAgentService`, unwrapping `error.cause?.message || error.message`:
+
+| Method | Parameters | Collection / Operation |
+| :--- | :--- | :--- |
+| `insertDataEntry(dataEntry)` | `object` | Inserts a message record (system, user, or assistant) into `AI_Data`. |
+| `insertConfigEntry(configEntry)` | `object` | Inserts initial session configuration into `AI_Config`. |
+| `updateConfigEntry(fields, values, conditionsFields, conditionsValues)` | `Array, Array, Array, Array` | Updates matching fields in `AI_Config`. |
+| `selectOneConfigEntry(field, conditionsFields, conditionsValues)` | `string, Array, Array` | Queries a single field/document from `AI_Config`. |
+| `selectAllConfigEntry(field, conditionsFields, conditionsValues, sort)` | `string, Array, Array, object` | Queries multiple records from `AI_Config` sorted by `sort`. |
+| `selectOneDataEntry(field, conditionsFields, conditionsValues)` | `string, Array, Array` | Queries a single record from `AI_Data`. |
+| `selectAllDataEntry(field, conditionsFields, conditionsValues, sort)` | `string, Array, Array, object` | Queries multiple records from `AI_Data` (used during log export). |
+
+---
+
+## 8. Unit Tests (`node:test`)
 
 ```javascript
 const { describe, it, beforeEach, afterEach, mock } = require('node:test');
@@ -253,341 +230,302 @@ function createMockHttp(body = {}) {
     return { req, res };
 }
 
-describe('IAgentController (Core Module) - Unit Test Suite', () => {
+describe('IAgentController - Complete Unit Test Suite', () => {
 
     beforeEach(() => {
-        // Hydrate Singleton state before each test
+        for (const timer of controller.timers.values()) clearTimeout(timer);
+        controller.timers.clear();
+
         controller.activity = { 'sess-1': true };
         controller.expiredSessions = [];
         controller.history = { 'sess-1': [] };
         controller.mode = { 'sess-1': 'Normal' };
-        controller.model = { 'sess-1': 'llama3' };
-        controller.modelType = { 'sess-1': 'base' };
-        controller.modelSystem = { 'sess-1': 'You are a helpful assistant.' };
-        controller.parameters = { 'sess-1': { temperature: 0.7 } };
+        controller.model = { 'sess-1': 'llama3.2:latest' };
+        controller.modelType = { 'sess-1': 'default' };
+        controller.modelSystem = { 'sess-1': '' };
+        controller.parameters = { 'sess-1': {} };
+        controller.resum = { 'sess-1': { text: '', count: 0 } };
         controller.GROQ = { 'sess-1': false };
-        controller.ollama = {}; // Mock initialized client
+        controller.ollama = {
+            chat: mock.fn(async () => ({ message: { content: 'Chat response' } })),
+            generate: mock.fn(async () => ({ response: 'Generate response' })),
+            create: mock.fn(async () => ({ status: 'success' }))
+        };
 
-        // Mock database service
         controller.iAgentService = {
-            insertDataEntry: mock.fn(async () => ({ acknowledged: true }))
+            insertDataEntry: mock.fn(async () => ({ acknowledged: true })),
+            insertConfigEntry: mock.fn(async () => ({ acknowledged: true })),
+            updateConfigEntry: mock.fn(async () => ({ modifiedCount: 1 })),
+            selectOneConfigEntry: mock.fn(async () => []),
+            selectAllDataEntry: mock.fn(async () => [])
         };
     });
 
     afterEach(() => {
+        for (const timer of controller.timers.values()) clearTimeout(timer);
+        controller.timers.clear();
         mock.restoreAll();
     });
 
-    describe('sendMessage() - Validations & Persistence', () => {
-        it('should fail with 500 if sessionId is missing', async () => {
-            const { req, res } = createMockHttp({ message: 'Hello', type: 'chat' });
-            await controller.sendMessage(req, res);
+    it('initAgent() should initialize a valid session and schedule its timer', async () => {
+        const { req, res } = createMockHttp({ mode: 'Normal', appName: 'TestApp' });
+        await controller.initAgent(req, res);
 
-            assert.equal(res.statusCode, 500);
-            assert.equal(res.body.details, 'The sessionId is required');
-        });
-
-        it('should fail with 500 if type is generate and promptWrapper is missing', async () => {
-            const { req, res } = createMockHttp({
-                sessionId: 'sess-1',
-                message: 'Summarize this',
-                type: 'generate'
-            });
-            await controller.sendMessage(req, res);
-
-            assert.equal(res.statusCode, 500);
-            assert.equal(res.body.details, 'The promptWrapper is required');
-        });
-
-        it('should reject requests when session is in expiredSessions', async () => {
-            controller.expiredSessions.push('sess-1');
-            const { req, res } = createMockHttp({
-                sessionId: 'sess-1',
-                message: 'Hello',
-                type: 'chat'
-            });
-            await controller.sendMessage(req, res);
-
-            assert.equal(res.statusCode, 500);
-            assert.equal(res.body.details, 'Session has expired');
-        });
+        assert.equal(res.statusCode, 200);
+        assert.equal(res.body.success, true);
+        assert.ok(res.body.sessionId);
+        assert.equal(controller.activity[res.body.sessionId], true);
+        assert.equal(controller.timers.has(res.body.sessionId), true);
     });
 
-    describe('expiredSessionConsult()', () => {
-        it('should return status "expired" when session is expired', async () => {
-            controller.expiredSessions = ['sess-exp'];
-            const { req, res } = createMockHttp({ sessionId: 'sess-exp' });
-            await controller.expiredSessionConsult(req, res);
-
-            assert.equal(res.statusCode, 200);
-            assert.equal(res.body.status, 'expired');
-            assert.match(res.body.msg, /lack of activity/);
+    it('fixModelSystem() should switch modelType to custom and persist only on changes', async () => {
+        const { req, res } = createMockHttp({
+            sessionId: 'sess-1',
+            system: 'You are a Node.js expert',
+            parameters: { temperature: 0.3 }
         });
+        await controller.fixModelSystem(req, res);
 
-        it('should return status "active" when session is active', async () => {
-            const { req, res } = createMockHttp({ sessionId: 'sess-1' });
-            await controller.expiredSessionConsult(req, res);
-
-            assert.equal(res.statusCode, 200);
-            assert.equal(res.body.status, 'active');
-            assert.equal(res.body.msg, '');
-        });
+        assert.equal(res.statusCode, 200);
+        assert.equal(controller.modelType['sess-1'], 'custom');
+        assert.equal(controller.iAgentService.updateConfigEntry.mock.callCount(), 1);
     });
 
-    describe('closureNotify() - Sequential Queue (Mutex)', () => {
-        it('should validate that activeSessionIds is an Array', async () => {
-            const { req, res } = createMockHttp({ activeSessionIds: 'not-an-array' });
-            await controller.closureNotify(req, res);
+    it('sendMessage() should inject systemPrompt in custom mode and persist to DB', async () => {
+        controller.modelType['sess-1'] = 'custom';
+        controller.modelSystem['sess-1'] = 'Keep answers brief.';
 
-            assert.equal(res.statusCode, 500);
-            assert.equal(res.body.details, 'The Array activeSessionIds is required');
+        const { req, res } = createMockHttp({
+            sessionId: 'sess-1',
+            message: 'Hello',
+            type: 'chat'
         });
+        await controller.sendMessage(req, res);
+
+        assert.equal(res.statusCode, 200);
+        assert.equal(res.body.answer, 'Chat response');
+        assert.equal(controller.history['sess-1'][0].role, 'system');
+        assert.equal(controller.iAgentService.insertDataEntry.mock.callCount(), 3);
     });
 });
 ```
 
+======================================================================================
 
 
 
-=======================================================================================
-
-
-
-# Documentación Técnica: `IAgentController` (Módulo Core del Agente IA - Español)
+# Documentación Técnica Completa: `IAgentController` (Módulo Core del Agente IA - Español)
 
 ## 1. Descripción General
-`IAgentController` (exportado como instancia **Singleton**) constituye el núcleo de procesamiento del microservicio privado de Inteligencia Artificial (`PRIVATE_AGENT_URL`). A diferencia del controlador *gateway* (`ApiIAgentController`), este módulo mantiene el estado en memoria de las sesiones activas, gestiona la persistencia obligatoria en MongoDB mediante `iAgentService`, orquesta los distintos modos de ventana de contexto y ejecuta las inferencias contra motores LLM locales (**Ollama**) o remotos (**GROQ**).
+`IAgentController` (exportado como instancia **Singleton**) constituye el núcleo de procesamiento del microservicio privado de Inteligencia Artificial (`PRIVATE_AGENT_URL`). A diferencia del controlador *gateway* (`ApiIAgentController`), este módulo gestiona el ciclo de vida completo de cada sesión en memoria, administra temporizadores de inactividad (`this.timers`), enruta las inferencias hacia **Ollama** local o un *pool* de GPUs mediante **LiteLLM** (`GRAPHICS_POOL`), realiza resúmenes iterativos del historial y persiste toda la actividad en MongoDB (`AI_Config` y `AI_Data`) mediante `iAgentService`.
 
 ### Responsabilidades Principales
-* **Validación y Control de Estado de Sesión:** Verificación de actividad (`this.activity`), detección de sesiones expiradas (`this.expiredSessions`), inicialización segura del historial (`this.history`) y mantenimiento de toda la conversación.
-* **Gestión de Ventana de Contexto Dinámica:** Soporte para múltiples estrategias de memoria (`ContextLess`, `Basic`, `Medium`, `Advanced`, `Normal`) con degradación automática (`NORMAL2MEDIUM`) y resumen iterativo mediante LLM.
-* **Inferencia Multi-Modo (`chat` vs `generate`):** Inyección de *System Prompts* para modelos personalizados (`custom`), interpolación de plantillas (`promptWrapper`) y ajuste dinámico de ventana de contexto (`num_ctx`) disponible desde el inicio de cada petición.
-* **Concurrencia Segura en Cierres (Mutex):** Implementación de una cola secuencial basada en promesas (`#queue`) en `closureNotify` para prevenir condiciones de carrera (*race conditions*).
-* **Capa de Abstracción de Persistencia (DAO Wrapper):** Métodos envoltorio (*wrappers*) estandarizados para operaciones CRUD sobre colecciones de datos y configuración en MongoDB. Todos los modos persisten de forma incondicional.
+* **Inicialización de Sesiones y Clientes LLM (`initAgent`):** Generación de UUIDs seguros (`crypto.randomUUID`), inicialización dinámica (*lazy loading*) de clientes `Ollama` o `OpenAI` (apuntando al *proxy* **LiteLLM** cuando `GRAPHICS_POOL === true`), configuración de *timeouts* de inactividad y registro inicial en `AI_Config`.
+* **Gestión de Modelos Personalizados (`createCustomModel` & `fixModelSystem`):** Creación de modelos derivados en Ollama (`ollama.create`, bloqueado explícitamente en modo `GRAPHICS_POOL`) y configuración dinámica en memoria de *System Prompts* e hiperparámetros (`custom`).
+* **Gestión de Ventana de Contexto Dinámica (`sendMessage`):** Soporte para `ContextLess`, `Basic`, `Medium` (resumen iterativo mediante `#buildMediumContext`), `Advanced` y `Normal` (escalado automático al superar `NORMAL2MEDIUM`). Todos los modos persisten de forma incondicional en MongoDB.
+* **Control de Expiración, Volcado a Logs y Concurrencia (`#executeAction` & `closureNotify`):** Limpieza de memoria al expirar el temporizador o al cerrar el usuario, volcado de la conversación a archivos JSON/TXT en `../../logs/<sessionId>.txt` y serialización de cierres mediante una cola secuencial (**Mutex** `#queue`).
 
 ---
 
-## 2. Estado Interno y Propiedades de la Clase
+## 2. Variables de Entorno y Configuración
 
-`IAgentController` opera sobre las siguientes estructuras de estado indexadas por `sessionId`:
+| Variable `.env` | Valor por Defecto | Tipo | Descripción |
+| :--- | :--- | :--- | :--- |
+| `HOST_OLLAMA` | `'127.0.0.1'` | `string` | Dirección IP o host del servidor Ollama local. |
+| `PORT_OLLAMA` | `'11434'` | `string` | Puerto del servidor Ollama local. |
+| `OLLAMA_VRAM_GB` | `4` | `number` | Memoria VRAM disponible en GB; determina `num_ctx` (`<=4` -> `2048`, `<=8` -> `4096`, `>8` -> `16384`). |
+| `DEFAULT_MODEL` | `'llama3.2:latest'` | `string` | Modelo LLM asignado por defecto si no se especifica uno en `initAgent`. |
+| `TIMEOUT` | `999999` | `number` | Tiempo en milisegundos para el ciclo de verificación de inactividad de sesión. |
+| `BASIC_SIZE` | `32` | `number` | Número máximo de mensajes recientes enviados en modo `Basic`. |
+| `NORMAL2MEDIUM` | `48` | `number` | Umbral de longitud del historial para escalar automáticamente de modo `Normal` a `Medium`. |
+| `MEDIUM_SIZE` | `24` | `number` | Número de mensajes activos que dispara una nueva compactación/resumen en modo `Medium`. |
+| `MEDIUM2ADVANCED` | `128` | `number` | Umbral reservado para el escalado de modo `Medium` a `Advanced`. |
+| `ADVANCED_SIZE` | `24` | `number` | Tamaño de ventana reservado para el modo `Advanced`. |
+| `GRAPHICS_POOL` | `false` | `boolean` | Parseado con `?.toLowerCase().trim() === 'true'`. Si es `true`, enruta las inferencias al *pool* LiteLLM en lugar de Ollama local. |
+| `LITELLM_URL` | `'http://localhost:4000/v1'` | `string` | URL base del *proxy* LiteLLM compatible con la API de OpenAI cuando `GRAPHICS_POOL === true`. |
+| `LITELLM_MASTER_KEY` | `''` | `string` | Clave de autenticación para el *proxy* LiteLLM. |
+| `EXPIRED_SESSION_ARRAY_LENGTH` | `99999` | `number` | Capacidad máxima circular (FIFO) del arreglo `this.expiredSessions`. |
+
+---
+
+## 3. Estado Interno de la Instancia (`constructor`)
+
+Todas las estructuras de sesión están indexadas por `sessionId` y todos los métodos públicos y de base de datos están enlazados (`bind(this)`) en el constructor para conservar el contexto en Express:
 
 | Propiedad | Tipo | Descripción |
 | :--- | :--- | :--- |
-| `activity` | `Record<string, boolean>` | Registro de actividad por sesión. Se marca en `true` en cada mensaje y `false` al cerrar. |
-| `expiredSessions` | `Array<string>` | Lista de IDs de sesiones cerradas por inactividad o por el usuario. |
-| `history` | `Record<string, Array<Message>>` | Historial completo de mensajes (`{ role, content }`) de la conversación. |
-| `mode` | `Record<string, string>` | Modo de gestión de contexto activo (`ContextLess`, `Basic`, `Medium`, `Advanced`, `Normal`). |
-| `model` | `Record<string, string>` | Nombre del modelo LLM asignado por defecto a la sesión. |
-| `modelType` | `Record<string, string>` | Tipo de modelo (`'custom'` o base). Si es `'custom'`, fuerza la inyección del *System Prompt*. |
-| `modelSystem` | `Record<string, string>` | Instrucciones de sistema (*System Prompt*) asociadas a la sesión. |
-| `parameters` | `Record<string, object>` | Hiperparámetros de inferencia (ej. `temperature`, `top_p`). |
-| `GROQ` | `Record<string, boolean>` | Flag booleano que determina si se usa Ollama (`false`) o GROQ (`true`). |
-| `ollama` | `OllamaClient` | Instancia del cliente SDK de Ollama. |
-| `iAgentService` | `IAgentService` | Servicio subyacente de acceso a base de datos (MongoDB). |
-| `#queue` | `Promise<void>` | Propiedad privada que actúa como *Mutex* secuencial para operaciones de cierre. |
+| `iAgentService` | `IAgentService` | Servicio DAO para interactuar con las colecciones `AI_Config` y `AI_Data` de MongoDB. |
+| `ollama` | `Ollama \| null` | Instancia del SDK oficial de Ollama (usado cuando `GRAPHICS_POOL === false`). |
+| `litellm` | `OpenAI \| undefined` | Instancia del SDK de OpenAI apuntando a `LITELLM_URL` (usado cuando `GRAPHICS_POOL === true`). |
+| `initialModel` | `string` | Copia del `default_model` cargado desde `.env`. |
+| `model` | `Record<string, string>` | Modelo activo asignado a cada `sessionId`. |
+| `modelType` | `Record<string, string>` | `'default'` (sin *System Prompt*) o `'custom'` (inyecta `modelSystem[sessionId]`). |
+| `modelSystem` | `Record<string, string>` | Texto del *System Prompt* configurado para la sesión. |
+| `parameters` | `Record<string, object>` | Hiperparámetros del modelo (ej. `temperature`, `top_p`). |
+| `history` | `Record<string, Array<Message>>` | Historial completo de la conversación (`{ role, content }`). |
+| `mode` | `Record<string, string>` | Modo de contexto de la sesión (`ContextLess`, `Normal`, `Basic`, `Medium`, `Advanced`). |
+| `resum` | `Record<string, { text: string, count: number }>` | Estado de resumen incremental para modo `Medium` (`text`: resumen acumulado; `count`: mensajes ya resumidos). |
+| `activity` | `Record<string, boolean>` | Bandera de actividad de la sesión (`true` si hubo actividad reciente, `false` pendiente de cierre). |
+| `timers` | `Map<string, Timeout>` | Mapa de temporizadores activos (`unref()`) por `sessionId`. |
+| `expiredSessions` | `Array<string>` | Historial circular de IDs de sesiones cerradas/expiradas. |
+| `GROQ` | `Record<string, boolean>` | Indica si la sesión utiliza GROQ (`true`) o Ollama/LiteLLM (`false`). |
+| `#queue` | `Promise<void>` | Puntero privado de cola secuencial (**Mutex**) para serializar `closureNotify`. |
 
 ---
 
-## 3. Diagramas de Secuencia (Mermaid)
+## 4. Diagramas de Secuencia (Mermaid)
 
-### 3.1. Flujo de `sendMessage` (Validación, Contexto, Inferencia y Persistencia)
+### 4.1. Ciclo de Vida Completo: Inicialización, Configuración, Mensajería y Cierre
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Gateway as ApiIAgentController
+    participant Client as ApiIAgentController
     participant Core as IAgentController
-    participant DB as iAgentService (MongoDB)
-    participant Ollama as Motor LLM (Ollama)
+    participant DB as MongoDB (iAgentService)
+    participant LLM as Ollama / LiteLLM Pool
 
-    Gateway->>Core: POST /send-message { sessionId, message, type, promptWrapper, model }
-    Core->>Core: Validar campos obligatorios, actividad y expiración
-    Core->>Core: Inicializar history[sessionId] = [] si no existe y obtener config = #detectOllamaConfig()
-    
-    opt type === 'chat' && modelType === 'custom'
-        Core->>Core: Inyectar/actualizar systemPrompt en history[sessionId][0]
-        Core->>DB: insertDataEntry(systemPrompt)
+    Client->>Core: POST /init-agent { mode, appName, GROQ, model }
+    Core->>Core: Generar sessionId (timestamp + randomUUID) y activar #timeoutActivate()
+    alt GRAPHICS_POOL === true
+        Core->>Core: Inicializar this.litellm (OpenAI SDK -> LITELLM_URL)
+    else GRAPHICS_POOL === false
+        Core->>Core: Inicializar this.ollama (Ollama SDK -> OLLAMA_URL)
+    end
+    Core->>DB: insertConfigEntry({ sessionId, action: ['initAgent'], appName })
+    Core-->>Client: 200 OK { success: true, sessionId }
+
+    opt Personalización de System Prompt
+        Client->>Core: POST /fix-model-system { sessionId, system, parameters }
+        Core->>Core: modelType[sessionId] = 'custom', actualizar modelSystem y parameters
+        Core->>DB: updateConfigEntry(AI_Config)
+        Core-->>Client: 200 OK { success: true }
     end
 
-    Core->>Core: history[sessionId].push({ role: 'user', content: message })
-
-    Note over Core: Construcción de message2Ollama según this.mode[sessionId]
-    alt Modo 'Medium'
-        Core->>Core: #buildMediumContext()
-        Core->>Ollama: #runGenerate() con config.num_ctx -> Resumir mensajes antiguos
-        Ollama-->>Core: Resumen condensado
-    else Modo 'Normal'
-        Core->>Core: Copiar historial completo y evaluar umbral NORMAL2MEDIUM
-    else Modo 'Basic' / 'ContextLess'
-        Core->>Core: Recortar últimos BASIC_SIZE mensajes (preservando system) o solo el último
-    end
-
+    Client->>Core: POST /send-message { sessionId, message, type, promptWrapper, model }
+    Core->>Core: Validar actividad, expiración, history[sessionId] y config = #detectOllamaConfig()
     Core->>DB: insertDataEntry(userMessage)
+    Core->>LLM: #runChat() o #runGenerate() (vía Ollama o LiteLLM según GRAPHICS_POOL)
+    LLM-->>Core: Respuesta generada
+    Core->>DB: insertDataEntry(assistantMessage)
+    Core-->>Client: 200 OK { success: true, history, answer }
+```
 
-    alt !GROQ[sessionId]
-        alt type === 'chat'
-            Core->>Ollama: #runChat({ model, messages: message2Ollama, options: { num_ctx } })
-            Ollama-->>Core: responseOllama.message.content
-        else type === 'generate'
-            Core->>Core: Reemplazar {{message}} en promptWrapper
-            Core->>Ollama: #runGenerate({ model, system, prompt, options: { num_ctx } })
-            Ollama-->>Core: responseOllama.response
+### 4.2. Temporizador de Inactividad (`#timeoutActivate` y `#executeAction`)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Timer as Node.js Event Loop (unref)
+    participant Core as IAgentController
+    participant DB as MongoDB (iAgentService)
+    participant FS as Sistema de Archivos (../../logs)
+
+    Note over Core: Sesión iniciada: activity[id] = true
+    Timer->>Core: Expira TIMEOUT ms -> #executeAction(id)
+    alt activity[id] === true (Hubo actividad en el periodo)
+        Core->>Core: activity[id] = false
+        Core->>Core: Reprogramar #timeoutActivate(id, TIMEOUT)
+    else activity[id] === false (Inactividad confirmada o closureNotify)
+        Core->>Core: Limpiar memoria (delete model, history, mode, resum, activity...)
+        Core->>Core: Registrar id en expiredSessions (FIFO máx EXPIREDSESSIONARRAYLENGTH)
+        Core->>DB: updateConfigEntry(enabled: false, finish_date: new Date())
+        Core->>DB: selectAllDataEntry('all', ['sessionId'], [id])
+        DB-->>Core: sessionDocs
+        opt sessionDocs.length > 0
+            Core->>FS: fs.writeFile('../../logs/<id>.txt', JSON.stringify(sessionDocs))
         end
     end
-
-    Core->>Core: history[sessionId].push({ role: 'assistant', content: textResponse })
-    Core->>DB: insertDataEntry(assistantMessage)
-    Core-->>Gateway: 200 OK { success: true, history, answer }
-```
-
-### 3.2. Cola Secuencial (Mutex) en `closureNotify`
-Ilustra cómo `#queue` serializa múltiples peticiones simultáneas de cierre para evitar condiciones de carrera y aislar fallos individuales.
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant Req1 as Petición Cierre 1 [sess-A]
-    participant Req2 as Petición Cierre 2 [sess-B]
-    participant Core as IAgentController (#queue)
-
-    Note over Core: Estado inicial: #queue = Promise.resolve()
-
-    Req1->>Core: POST /closure-notify ["sess-A"]
-    Core->>Core: task1 = #queue.then(...)
-    Core->>Core: #queue = task1.catch(() => {})
-    
-    Req2->>Core: POST /closure-notify ["sess-B"] (Llega en paralelo)
-    Core->>Core: task2 = task1.then(...) (Espera a task1)
-    Core->>Core: #queue = task2.catch(() => {})
-
-    Core->>Core: Ejecuta #executeAction("sess-A", "Closed by the user")
-    Core-->>Req1: 204 No Content
-
-    Note over Core: task1 finaliza -> Se desbloquea task2 automáticamente
-    Core->>Core: Ejecuta #executeAction("sess-B", "Closed by the user")
-    Core-->>Req2: 204 No Content
 ```
 
 ---
 
-## 4. Referencia Detallada de Métodos HTTP
+## 5. Métodos Privados (`#`)
 
-### 4.1. `sendMessage(req, res)`
-Procesa un turno de conversación o generación única, gestiona la memoria y persiste todas las entradas en MongoDB.
-
-#### Validaciones de Entrada (`req.body`)
-1. `sessionId`: Obligatorio. Lanza `The sessionId is required`.
-2. `message`: Obligatorio y no vacío (`trim() !== ''`). Lanza `The message cannot be empty`.
-3. `type`: Obligatorio (`'chat'` o `'generate'`). Lanza `The type is required`.
-4. `promptWrapper`: Obligatorio únicamente si `type === 'generate'`. Lanza `The promptWrapper is required`.
-5. `model`: Opcional (por defecto `''`). Si `model.trim() !== ''`, sobreescribe temporalmente `this.model[sessionId]` **solo para esta petición**.
-
-#### Validaciones de Ciclo de Vida e Inicialización Segura
-* **Existencia de sesión:** Si `!(sessionId in this.activity)`, lanza `Session activity record not found. Please initialize the agent first.`. En caso contrario, marca `this.activity[sessionId] = true`.
-* **Expiración:** Si `this.expiredSessions.includes(sessionId)`, lanza `Session has expired`.
-* **Inicialización previa:** Garantiza `if (!this.history[sessionId]) this.history[sessionId] = [];` y carga `const config = this.#detectOllamaConfig();` antes de cualquier manipulación de historial o resumen de contexto.
-
-#### Modos de Gestión de Contexto (`this.mode[sessionId]`)
-*Todos los modos almacenan incondicionalmente los mensajes de sistema, usuario y asistente en MongoDB mediante `this.insertDataEntry()`.*
-
-* **`ContextLess`:** Envía únicamente el último mensaje del usuario (`slice(-1)`), sin memoria conversacional previa.
-* **`Basic`:** Envía los últimos `BASIC_SIZE` mensajes. Si existe un mensaje con `role === 'system'` en la posición `0`, lo preserva siempre como primer elemento.
-* **`Medium`:** Invoca el método privado `#buildMediumContext`, utilizando un *callback* asíncrono que llama a `#runGenerate` con `temperature: 0.2` y `num_ctx: config.num_ctx` para resumir progresivamente los mensajes antiguos en español.
-* **`Advanced`:** *(En desarrollo / Placeholder)* Almacena el mensaje en historial y BD; pendiente de implementar el algoritmo avanzado de extracción de contexto.
-* **`Normal` (y `default`):** Envía el historial completo (`[...this.history[sessionId]]`). Si `this.history[sessionId].length >= NORMAL2MEDIUM`, actualiza automáticamente `this.mode[sessionId] = 'Medium'` para futuras interacciones.
-
-#### Ejecución de Inferencia
-* **Chat (`type === 'chat'`):** Llama a `this.#runChat` pasando el arreglo `message2Ollama` y `num_ctx: config.num_ctx`.
-* **Generate (`type === 'generate'`):** Sustituye el marcador `{{message}}` dentro de `promptWrapper` por el mensaje del usuario, pasa `this.modelSystem[sessionId]` en el campo `system` y ejecuta `this.#runGenerate`.
-* **GROQ (`Boolean(this.GROQ[sessionId]) === true`):** *(Pendiente de implementación - `ToDo`)*.
-
-#### Respuesta HTTP
-* **`200 OK`:**
-  ```json
-  {
-    "success": true,
-    "message": "Message sent successfully",
-    "history": [
-      { "role": "user", "content": "Hola" },
-      { "role": "assistant", "content": "¡Hola! ¿En qué puedo ayudarte?" }
-    ],
-    "answer": "¡Hola! ¿En qué puedo ayudarte?"
-  }
-  ```
-* **`500 Internal Server Error`:**
-  ```json
-  {
-    "success": false,
-    "error": "Error in Intelligence Agent Module Failed to send the message",
-    "details": "..."
-  }
-  ```
-
----
-
-### 4.2. `expiredSessionConsult(req, res)`
-Verifica si una sesión ha sido marcada como expirada por inactividad.
-
-* **Cuerpo de la petición (`req.body`):** `{ sessionId: string }` (obligatorio).
-* **Respuesta Sesión Expirada (`200 OK`):**
-  ```json
-  {
-    "success": true,
-    "status": "expired",
-    "msg": "A lack of activity has been detected and the session has been closed; you must start over."
-  }
-  ```
-* **Respuesta Sesión Activa (`200 OK`):**
-  ```json
-  {
-    "success": true,
-    "msg": "",
-    "status": "active"
-  }
-  ```
-
----
-
-### 4.3. `closureNotify(req, res)`
-Procesa el cierre definitivo de una lista de sesiones utilizando una cola secuencial (**Mutex**) para evitar condiciones de carrera.
-
-* **Cuerpo de la petición (`req.body`):** `{ activeSessionIds: Array<string> }` (obligatorio).
-* **Mecanismo de Concurrencia (`#queue`):**
-  * Encadena cada petición a `this.#queue = this.#queue.then(...)`.
-  * Añade `.catch(() => {})` al actualizar `#queue` para garantizar que un error en una petición no deje la cola en estado *rejected* bloqueando peticiones posteriores.
-  * Itera secuencialmente sobre `activeSessionIds`, establece `this.activity[sessionId] = false` y ejecuta `await this.#executeAction(sessionId, 'Closed by the user')`.
-  * Si alguna sesión falla al cerrarse, continúa procesando las restantes y al final lanza un error agregado con todas las sesiones fallidas.
-* **Respuesta HTTP:** `204 No Content` si todas cerraron correctamente, o `500 Internal Server Error` si ocurrió algún fallo.
-
----
-
-## 5. Métodos de Persistencia (Wrappers de Base de Datos)
-
-Todos los métodos de base de datos delegan la ejecución en `this.iAgentService`, capturando errores de bajo nivel (`error.cause?.message || error.message`) y relanzándolos con contexto estandarizado:
-
-| Método | Parámetros | Descripción |
+| Método Privado | Firma | Descripción Detallada |
 | :--- | :--- | :--- |
-| `insertDataEntry(dataEntry)` | `dataEntry: object` | Inserta un registro de interacción (mensaje de sistema, usuario o asistente) en la colección de datos. |
-| `insertConfigEntry(configEntry)` | `configEntry: object` | Inserta un nuevo registro de configuración de sesión o modelo. |
-| `updateConfigEntry(fields, values, conditionsFields, conditionsValues)` | `Array, Array, Array, Array` | Actualiza campos específicos de configuración filtrando por condiciones. |
-| `selectOneConfigEntry(field, conditionsFields, conditionsValues)` | `string, Array, Array` | Consulta un único documento/campo de configuración. |
-| `selectAllConfigEntry(field, conditionsFields, conditionsValues, sort)` | `string, Array, Array, object` | Consulta múltiples registros de configuración con soporte de ordenamiento (`sort`). |
-| `selectOneDataEntry(field, conditionsFields, conditionsValues)` | `string, Array, Array` | Consulta un único registro de historial/datos. |
-| `selectAllDataEntry(field, conditionsFields, conditionsValues, sort)` | `string, Array, Array, object` | Consulta múltiples registros de historial/datos con soporte de ordenamiento (`sort`). |
+| `#runChat` | `async (params)` | Abstrae la inferencia conversacional. Si `GRAPHICS_POOL === true`, traduce `params` al formato OpenAI (`this.litellm.chat.completions.create`) pasando `extra_body: { options }`. En caso contrario, delega directamente en `this.ollama.chat(params)`. |
+| `#runGenerate` | `async (params)` | Abstrae la inferencia de completado único. Si `GRAPHICS_POOL === true`, convierte `system` y `prompt` en un arreglo `messages` de dos elementos y llama a `this.litellm.chat.completions.create`. En caso contrario, llama a `this.ollama.generate(params)`. |
+| `#executeAction` | `async (id, reason)` | Ejecuta la lógica de expiración/cierre. Si `this.activity[id] === true`, la cambia a `false` y renueva el temporizador (doble paso de gracia). Si es `false`, borra todas las claves de la sesión en memoria, añade `id` a `expiredSessions`, marca `enabled: false` en `AI_Config` y exporta todos los documentos de `AI_Data` a `../../logs/<safeId>.txt`. |
+| `#detectOllamaConfig` | `()` | Calcula el tamaño de ventana de contexto (`num_ctx`) en función de `VRAM_GB`: `<= 4` devuelve `{ num_ctx: 2048 }`, `<= 8` devuelve `{ num_ctx: 4096 }`, y `> 8` devuelve `{ num_ctx: 16384 }`. |
+| `#timeoutActivate` | `(id, timeMs)` | Crea un `setTimeout` hacia `#executeAction(id)` si no existe uno previo en `this.timers` y llama a `.unref()` para no impedir el apagado limpio del proceso Node.js. |
+| `#timeoutCancel` | `(id)` | Cancela con `clearTimeout` y elimina el temporizador asociado a `id` en `this.timers`. |
+| `#buildMediumContext` | `async (sessionId, summarizeFn)` | Implementa la compactación progresiva del historial. Cuando los mensajes activos no resumidos alcanzan `MEDIUM_SIZE`, conserva los `Math.floor(MEDIUM_SIZE / 2)` más recientes, resume los anteriores llamando a `summarizeFn` (incorporando el resumen previo `this.resum[sessionId].text`) e inyecta el resultado envuelto en `<conversation_summary>...</conversation_summary>`. |
 
 ---
 
-## 6. Implementaciones Pendientes (`ToDo`)
+## 6. Referencia de Endpoints Públicos (HTTP)
 
-* **Modo `Advanced` (`case 'Advanced':`):** Definir el algoritmo de selección/extracción de contexto en `message2Ollama`.
-* **Selección dinámica de GPU (`type === 'generate'`):** Configurar las variables de entorno `OLLAMA_URL` y `VRAM_GB` según la tarjeta gráfica disponible.
-* **Integración con GROQ:** Completar la rama `else` en `sendMessage` cuando `this.GROQ[sessionId]` sea verdadero.
+### 6.1. `initAgent(req, res)`
+Inicializa una nueva sesión de agente IA, instancia el cliente LLM correspondiente y registra la sesión en MongoDB.
+
+* **Parámetros (`req.body`):**
+  * `mode` (`string`, **obligatorio**): `'ContextLess'`, `'Normal'`, `'Basic'`, `'Medium'` o `'Advanced'`.
+  * `appName` (`string`, **obligatorio**): Identificador de la aplicación cliente.
+  * `GROQ` (`boolean`, opcional, defecto `false`): Habilita el uso de GROQ.
+  * `model` (`string`, opcional, defecto `DEFAULT_MODEL`): Modelo inicial de la sesión.
+* **Nota técnica importante sobre `GRAPHICS_POOL`:** Cuando `GRAPHICS_POOL === true` y `GROQ === false`, se inicializa `this.litellm` dejando `this.ollama = null`. *(En el código fuente actual, la guarda `if ((this.ollama == null) && (GROQ == false))` lanzaría error si `GRAPHICS_POOL === true`, por lo que conviene ajustarla a `if (!GRAPHICS_POOL && (this.ollama == null) && (GROQ == false))`).*
+* **Respuesta `200 OK`:** `{ success: true, sessionId: "<timestamp>-<uuid>", message: "Agent initialized successfully" }`.
+
+### 6.2. `createCustomModel(req, res)`
+Crea un modelo personalizado en Ollama mediante `ollama.create` y lo asigna como modelo activo de la sesión.
+
+* **Restricción:** Si `GRAPHICS_POOL === true`, lanza inmediatamente `Custom model creation is not supported when running in GRAPHICS_POOL (LiteLLM) mode.`.
+* **Parámetros (`req.body`):** `sessionId` (**obligatorio**), `modelName` (**obligatorio**), `from` (opcional, defecto `default_model`), `system` (opcional), `parameters` (opcional).
+* **Persistencia:** Actualiza en `AI_Config` los campos `modelName`, `from`, `system_prompt`, `parameters`, `action` (añade `'createCustomModel'`) y `update_dates`.
+* **Respuesta `200 OK`:** `{ success: true, message: "Model created successfully." }`.
+
+### 6.3. `fixModelSystem(req, res)`
+Configura en memoria un *System Prompt* y/o parámetros sin crear un modelo físico en Ollama, marcando `this.modelType[sessionId] = 'custom'`.
+
+* **Parámetros (`req.body`):** `sessionId` (**obligatorio**), `system` (opcional, defecto `''`), `parameters` (opcional, defecto `{}`).
+* **Optimización de escritura:** Compara `this.modelSystem[sessionId] !== system` y `JSON.stringify(this.parameters[sessionId]) !== JSON.stringify(parameters)`. Solo actualiza MongoDB (`AI_Config`) si hubo cambios reales (`fixModelChanged === true`).
+* **Respuesta `200 OK`:** `{ success: true, message: "Model fixed successfully." }`.
+
+### 6.4. `sendMessage(req, res)`
+Ejecuta un turno de conversación (`type: 'chat'`) o una generación aislada (`type: 'generate'`).
+
+* **Parámetros (`req.body`):** `sessionId` (**obligatorio**), `message` (**obligatorio**, no vacío), `type` (**obligatorio**: `'chat'` | `'generate'`), `promptWrapper` (**obligatorio** si `type === 'generate'`), `model` (opcional, sobreescribe el modelo solo para esa petición).
+* **Flujo de ejecución:**
+  1. Marca `this.activity[sessionId] = true`, valida que no esté en `this.expiredSessions`, inicializa `this.history[sessionId] = []` si no existe y obtiene `config = this.#detectOllamaConfig()`.
+  2. Si `type === 'chat'` y `this.modelType[sessionId] === 'custom'`, asegura que `systemPrompt` esté en `this.history[sessionId][0]` y lo guarda en `AI_Data`.
+  3. Construye `message2Ollama` según `this.mode[sessionId]` (`ContextLess`, `Basic`, `Medium`, `Advanced`, `Normal` con escalado `NORMAL2MEDIUM`) y guarda el mensaje del usuario en `AI_Data`.
+  4. Valida `if (!GRAPHICS_POOL && !this.ollama)` y ejecuta `this.#runChat` o `this.#runGenerate` (interpolando `{{message}}` en `promptWrapper`).
+  5. Guarda la respuesta del asistente en `this.history[sessionId]` y en `AI_Data`.
+* **Respuesta `200 OK`:** `{ success: true, message: "Message sent successfully", history: [...], answer: "..." }`.
+
+### 6.5. `expiredSessionConsult(req, res)`
+Consulta si un `sessionId` figura en `this.expiredSessions`.
+
+* **Parámetros (`req.body`):** `sessionId` (**obligatorio**).
+* **Respuesta `200 OK`:** `{ success: true, status: "expired" | "active", msg: "..." }`.
+
+### 6.6. `closureNotify(req, res)`
+Cierra definitivamente una lista de sesiones de forma secuencial mediante el **Mutex** `#queue`.
+
+* **Parámetros (`req.body`):** `activeSessionIds` (`Array<string>`, **obligatorio**).
+* **Comportamiento:** Encadena la tarea en `this.#queue = task.catch(() => {})` para evitar bloqueos ante errores, establece `this.activity[sessionId] = false` y ejecuta `await this.#executeAction(sessionId, 'Closed by the user')` para cada ID.
+* **Respuesta:** `204 No Content` si todas cerraron correctamente, o `500 Internal Server Error` detallando las sesiones fallidas.
 
 ---
 
-## 7. Pruebas Unitarias (`node:test`)
+## 7. Métodos Wrapper de Base de Datos (MongoDB)
 
-Debido a que `IAgentController` se exporta como instancia *Singleton* (`module.exports = new IAgentController()`), las pruebas unitarias hidratan las propiedades de estado de la instancia en `beforeEach` y simulan (`mock.method`) las llamadas a `iAgentService` y los métodos internos.
+Todos los métodos capturan errores de `this.iAgentService` extrayendo `error.cause?.message || error.message`:
+
+| Método | Parámetros | Colección / Operación |
+| :--- | :--- | :--- |
+| `insertDataEntry(dataEntry)` | `object` | Inserta un mensaje (sistema, usuario o asistente) en `AI_Data`. |
+| `insertConfigEntry(configEntry)` | `object` | Inserta la configuración inicial de sesión en `AI_Config`. |
+| `updateConfigEntry(fields, values, conditionsFields, conditionsValues)` | `Array, Array, Array, Array` | Actualiza campos en `AI_Config` según condiciones. |
+| `selectOneConfigEntry(field, conditionsFields, conditionsValues)` | `string, Array, Array` | Consulta un campo/documento único en `AI_Config`. |
+| `selectAllConfigEntry(field, conditionsFields, conditionsValues, sort)` | `string, Array, Array, object` | Consulta múltiples registros en `AI_Config` ordenados por `sort`. |
+| `selectOneDataEntry(field, conditionsFields, conditionsValues)` | `string, Array, Array` | Consulta un registro único en `AI_Data`. |
+| `selectAllDataEntry(field, conditionsFields, conditionsValues, sort)` | `string, Array, Array, object` | Consulta múltiples registros en `AI_Data` (usado al volcar logs). |
+
+---
+
+## 8. Pruebas Unitarias (`node:test`)
 
 ```javascript
 const { describe, it, beforeEach, afterEach, mock } = require('node:test');
@@ -606,95 +544,82 @@ function createMockHttp(body = {}) {
     return { req, res };
 }
 
-describe('IAgentController (Core Module) - Suite de Pruebas Unitarias', () => {
+describe('IAgentController - Suite Completa de Pruebas Unitarias', () => {
 
     beforeEach(() => {
-        // Hidratar estado base del Singleton antes de cada prueba
+        for (const timer of controller.timers.values()) clearTimeout(timer);
+        controller.timers.clear();
+
         controller.activity = { 'sess-1': true };
         controller.expiredSessions = [];
         controller.history = { 'sess-1': [] };
         controller.mode = { 'sess-1': 'Normal' };
-        controller.model = { 'sess-1': 'llama3' };
-        controller.modelType = { 'sess-1': 'base' };
-        controller.modelSystem = { 'sess-1': 'Eres un asistente útil.' };
-        controller.parameters = { 'sess-1': { temperature: 0.7 } };
+        controller.model = { 'sess-1': 'llama3.2:latest' };
+        controller.modelType = { 'sess-1': 'default' };
+        controller.modelSystem = { 'sess-1': '' };
+        controller.parameters = { 'sess-1': {} };
+        controller.resum = { 'sess-1': { text: '', count: 0 } };
         controller.GROQ = { 'sess-1': false };
-        controller.ollama = {}; // Simular cliente inicializado
+        controller.ollama = {
+            chat: mock.fn(async () => ({ message: { content: 'Respuesta chat' } })),
+            generate: mock.fn(async () => ({ response: 'Respuesta generate' })),
+            create: mock.fn(async () => ({ status: 'success' }))
+        };
 
-        // Mock del servicio de base de datos
         controller.iAgentService = {
-            insertDataEntry: mock.fn(async () => ({ acknowledged: true }))
+            insertDataEntry: mock.fn(async () => ({ acknowledged: true })),
+            insertConfigEntry: mock.fn(async () => ({ acknowledged: true })),
+            updateConfigEntry: mock.fn(async () => ({ modifiedCount: 1 })),
+            selectOneConfigEntry: mock.fn(async () => []),
+            selectAllDataEntry: mock.fn(async () => [])
         };
     });
 
     afterEach(() => {
+        for (const timer of controller.timers.values()) clearTimeout(timer);
+        controller.timers.clear();
         mock.restoreAll();
     });
 
-    describe('sendMessage() - Validaciones y Persistencia', () => {
-        it('debe fallar con 500 si falta sessionId', async () => {
-            const { req, res } = createMockHttp({ message: 'Hola', type: 'chat' });
-            await controller.sendMessage(req, res);
+    it('initAgent() debe inicializar una sesión válida y crear su timer', async () => {
+        const { req, res } = createMockHttp({ mode: 'Normal', appName: 'TestApp' });
+        await controller.initAgent(req, res);
 
-            assert.equal(res.statusCode, 500);
-            assert.equal(res.body.details, 'The sessionId is required');
-        });
-
-        it('debe fallar con 500 si type es generate y falta promptWrapper', async () => {
-            const { req, res } = createMockHttp({
-                sessionId: 'sess-1',
-                message: 'Resume esto',
-                type: 'generate'
-            });
-            await controller.sendMessage(req, res);
-
-            assert.equal(res.statusCode, 500);
-            assert.equal(res.body.details, 'The promptWrapper is required');
-        });
-
-        it('debe rechazar peticiones si la sesión está en expiredSessions', async () => {
-            controller.expiredSessions.push('sess-1');
-            const { req, res } = createMockHttp({
-                sessionId: 'sess-1',
-                message: 'Hola',
-                type: 'chat'
-            });
-            await controller.sendMessage(req, res);
-
-            assert.equal(res.statusCode, 500);
-            assert.equal(res.body.details, 'Session has expired');
-        });
+        assert.equal(res.statusCode, 200);
+        assert.equal(res.body.success, true);
+        assert.ok(res.body.sessionId);
+        assert.equal(controller.activity[res.body.sessionId], true);
+        assert.equal(controller.timers.has(res.body.sessionId), true);
     });
 
-    describe('expiredSessionConsult()', () => {
-        it('debe retornar status "expired" cuando la sesión está expirada', async () => {
-            controller.expiredSessions = ['sess-exp'];
-            const { req, res } = createMockHttp({ sessionId: 'sess-exp' });
-            await controller.expiredSessionConsult(req, res);
-
-            assert.equal(res.statusCode, 200);
-            assert.equal(res.body.status, 'expired');
-            assert.match(res.body.msg, /lack of activity/);
+    it('fixModelSystem() debe cambiar modelType a custom y persistir solo si hay cambios', async () => {
+        const { req, res } = createMockHttp({
+            sessionId: 'sess-1',
+            system: 'Eres un experto en Node.js',
+            parameters: { temperature: 0.3 }
         });
+        await controller.fixModelSystem(req, res);
 
-        it('debe retornar status "active" cuando la sesión sigue activa', async () => {
-            const { req, res } = createMockHttp({ sessionId: 'sess-1' });
-            await controller.expiredSessionConsult(req, res);
-
-            assert.equal(res.statusCode, 200);
-            assert.equal(res.body.status, 'active');
-            assert.equal(res.body.msg, '');
-        });
+        assert.equal(res.statusCode, 200);
+        assert.equal(controller.modelType['sess-1'], 'custom');
+        assert.equal(controller.iAgentService.updateConfigEntry.mock.callCount(), 1);
     });
 
-    describe('closureNotify() - Cola Secuencial (Mutex)', () => {
-        it('debe validar que activeSessionIds sea un Array', async () => {
-            const { req, res } = createMockHttp({ activeSessionIds: 'no-es-array' });
-            await controller.closureNotify(req, res);
+    it('sendMessage() debe inyectar systemPrompt en modo custom y persistir en BD', async () => {
+        controller.modelType['sess-1'] = 'custom';
+        controller.modelSystem['sess-1'] = 'Responde breve.';
 
-            assert.equal(res.statusCode, 500);
-            assert.equal(res.body.details, 'The Array activeSessionIds is required');
+        const { req, res } = createMockHttp({
+            sessionId: 'sess-1',
+            message: 'Hola',
+            type: 'chat'
         });
+        await controller.sendMessage(req, res);
+
+        assert.equal(res.statusCode, 200);
+        assert.equal(res.body.answer, 'Respuesta chat');
+        assert.equal(controller.history['sess-1'][0].role, 'system');
+        assert.equal(controller.iAgentService.insertDataEntry.mock.callCount(), 3);
     });
 });
 ```
