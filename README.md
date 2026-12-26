@@ -600,8 +600,7 @@ Todos los métodos capturan errores de `this.iAgentService` extrayendo `error.ca
 
 ---
 
-## Arquitectura Global del Sistema de Agente IA (Gateway + Core)
-# Global AI Agent System Architecture (Gateway + Core)
+# Arquitectura Global del Sistema de Agente IA (Gateway + Core)
 
 > **Guía Unificada de Arquitectura / Unified Architecture Guide**  
 > **Componentes:** `ApiIAgentController` (API Gateway / BFF) + `IAgentController` (Core AI Engine)  
