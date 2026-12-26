@@ -770,7 +770,8 @@ describe('IAgentController - Suite Definitiva de Pruebas Unitarias', () => {
     });
 
 
-    # Arquitectura Global del Sistema de Agente IA (Gateway + Core)
+```
+# Arquitectura Global del Sistema de Agente IA (Gateway + Core)
 # Global AI Agent System Architecture (Gateway + Core)
 
 > **Guía Unificada de Arquitectura / Unified Architecture Guide**  
