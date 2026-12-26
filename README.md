@@ -597,12 +597,10 @@ Todos los métodos capturan errores de `this.iAgentService` extrayendo `error.ca
 | `selectAllConfigEntry(field, conditionsFields, conditionsValues, sort)` | `string, Array, Array, object` | Consulta múltiples registros en `AI_Config` ordenados por `sort`. |
 | `selectOneDataEntry(field, conditionsFields, conditionsValues)` | `string, Array, Array` | Consulta un registro único en `AI_Data`. |
 | `selectAllDataEntry(field, conditionsFields, conditionsValues, sort)` | `string, Array, Array, object` | Consulta múltiples registros en `AI_Data` (usado al volcar logs). |
-```
 
 ---
 
-```
-# Arquitectura Global del Sistema de Agente IA (Gateway + Core)
+## Arquitectura Global del Sistema de Agente IA (Gateway + Core)
 # Global AI Agent System Architecture (Gateway + Core)
 
 > **Guía Unificada de Arquitectura / Unified Architecture Guide**  
