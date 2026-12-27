@@ -97,9 +97,12 @@ Creates a custom model configuration or `Modelfile` definition in Ollama.
 - **Example Request Body (`application/json`):**
   ```json
   {
-    "name": "custom-assistant",
-    "modelfile": "FROM llama3
-SYSTEM You are a concise code reviewer."
+    "model": "custom-assistant",
+    "from": "llama3",
+    "system": "You are a concise code reviewer.",
+    "parameters": {
+      "temperature": 0.5
+    }
   }
   ```
 
@@ -254,7 +257,7 @@ app.listen(3000, () => {
 ```
 
 
-=============================================================================================================
+=========================================================================================
 
 
 
@@ -355,9 +358,12 @@ Crea una configuración de modelo personalizado o definición `Modelfile` en Oll
 - **Ejemplo de Cuerpo de Petición (`application/json`):**
   ```json
   {
-    "name": "custom-assistant",
-    "modelfile": "FROM llama3
-SYSTEM Eres un revisor de código conciso."
+    "model": "custom-assistant",
+    "from": "llama3",
+    "system": "Eres un revisor de código conciso.",
+    "parameters": {
+      "temperature": 0.5
+    }
   }
   ```
 
