@@ -40,7 +40,7 @@ const ADVANCED_SIZE = Number(process.env.ADVANCED_SIZE) || 24
 const GRAPHICS_POOL = process.env.GRAPHICS_POOL?.toLowerCase().trim() === 'true';
 
 // Size of the array that internally stores expired sessions
-const EXPIREDSESSIONARRAYLENGTH = Number(process.env.EXPIRED_SESSION_ARRAY_LENGTH) || 99999;
+const EXPIREDSESSIONARRAYLENGTH = Number(process.env.EXPIRED_SESSION_ARRAY_LENGTH) || 999;
 
 
 class IAgentController extends EventEmitter {
@@ -1083,7 +1083,7 @@ class IAgentController extends EventEmitter {
                 return res.status(200).json({ 
                     success: true,
                     status: 'expired', 
-                    msg: "A lack of activity has been detected and the session has been closed; you must start over." 
+                    msg: "A lack of activity has been detected or the administrator has decided to close the session; you must start over." 
                 });
             }
 
@@ -1116,6 +1116,8 @@ class IAgentController extends EventEmitter {
     #queue = Promise.resolve();
 
     async closureNotify(req, res) {
+
+        console.log('🚨 closureNotify recibido con IDs:', req.body.activeSessionIds);
 
         // If requests arrive simultaneously, they are not executed in parallel; each one waits for the previous one to finish.
         const task = this.#queue.then(async () => {
@@ -1218,17 +1220,32 @@ class IAgentController extends EventEmitter {
         };
     }
 
+
+    /**
+    * Retrieves and formats the message history of an expired session from a log file.
+    *
+    * Sanitizes the session identifier to prevent Path Traversal attacks, reads the 
+    * corresponding `.txt` file from the logs directory, and parses its JSON content.
+    * Returns an empty history if the file does not exist (`ENOENT`) or if an error occurs.
+    *
+    * @async
+    * @param {string|number} sessionId - The unique identifier of the expired session.
+    * @returns {Promise<{ history: Array<{ role: string, content: string }> }>} An object containing the formatted message history array.
+    */
     async getExpiredSessionInfo(sessionId) {
 
         try {
 
+            // Resolve the target log file path safely to prevent path traversal
             const sessionsDir = path.join(__dirname, '../../logs');
             const safeId = path.basename(String(sessionId));
             const filePath = path.join(sessionsDir, `${safeId}.txt`);
 
+            // Read and parse the JSON content from the session log file
             const rawContent = await fs.readFile(filePath, 'utf-8');
             const messagesArray = JSON.parse(rawContent);
 
+            // Normalize the message structure if the parsed data is a valid array
             const history = Array.isArray(messagesArray)
                 ? messagesArray.map(item => ({
                     role: item.role,
@@ -1240,12 +1257,12 @@ class IAgentController extends EventEmitter {
 
         } catch (error) {
 
-            if (error.code !== 'ENOENT') {
-                console.error('Error leyendo sesión expirada:', error);
-            }
+            // Ignore "file not found" errors (ENOENT) and log unexpected failures
+            if (error.code !== 'ENOENT') console.error('Error reading expired session:', error);
             return { history: [] };
         }
     }
+
 
 
 

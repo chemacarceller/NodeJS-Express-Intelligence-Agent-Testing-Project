@@ -1,44 +1,70 @@
+# ==============================================================================
+# @file docker-compose.yml
+# @description Docker Compose configuration for the Intelligence Agent Project.
+#              Orchestrates the Node.js/PM2 application container (`iagent`) and
+#              the authenticated MongoDB 8.2 database service (`mongo-server`)
+#              over an isolated bridge network.
+# ==============================================================================
+
 name: intelligence-agent-project
 
 services:
+  # ----------------------------------------------------------------------------
+  # Application Service: Node.js Intelligence Agent API & Dashboard
+  # ----------------------------------------------------------------------------
   iagent:
     build:
+      # Set build context to the repository root so shared files are accessible
       context: ../..
       dockerfile: docker/full-project-intelligence-agent/Dockerfile
     restart: unless-stopped
     ports:
+      # Expose application HTTP port (Host:Container)
       - "4500:4500"
     env_file:
+      # Load environment variables (e.g., MONGO_URI, HOST_OLLAMA) from root .env
       - ../../.env
     entrypoint: >
       sh -c '
+      # Remap localhost Ollama references to Docker host gateway inside the container
       if [ "$$HOST_OLLAMA" = "localhost" ] || [ "$$HOST_OLLAMA" = "127.0.0.1" ]; then
         export HOST_OLLAMA="host.docker.internal";
       fi;
+      # Start the Node.js server in foreground mode using PM2 runtime
       exec pm2-runtime start ./bin/www --name AMVC_ReactJS_Testing
       '
     extra_hosts:
+      # Allow the container to communicate with services running on the host machine (e.g., Ollama)
       - "host.docker.internal:host-gateway"
     depends_on:
+      # Wait until MongoDB passes its healthcheck before starting the application
       mongo-server:
         condition: service_healthy
     networks:
       - red-mongo
 
+  # ----------------------------------------------------------------------------
+  # Database Service: MongoDB 8.2 with Authentication & Persistent Storage
+  # ----------------------------------------------------------------------------
   mongo-server:
     image: mongo:8.2
     container_name: mongo-server
+    # Enforce database authentication
     command: ["--auth"]
     restart: "no"
     ports:
+      # Expose MongoDB port to the host machine
       - "27017:27017"
     environment:
+      # Initial root credentials created on first volume initialization
       MONGO_INITDB_ROOT_USERNAME: admin
       MONGO_INITDB_ROOT_PASSWORD: eagem06
     volumes:
+      # Persist MongoDB data and configuration on external host storage
       - /run/media/ubuntu/IAMODELS/MongoDB_Data:/data/db
       - /run/media/ubuntu/IAMODELS/MongoDB_Config:/data/configdb
     healthcheck:
+      # Verify database readiness and authentication via mongosh ping command
       test: ["CMD", "mongosh", "-u", "admin", "-p", "eagem06", "--authenticationDatabase", "admin", "--quiet", "--eval", "db.adminCommand('ping').ok"]
       interval: 10s
       timeout: 5s
@@ -47,6 +73,10 @@ services:
     networks:
       - red-mongo
 
+# ------------------------------------------------------------------------------
+# Network Definitions
+# ------------------------------------------------------------------------------
 networks:
   red-mongo:
+    # Isolated bridge network enabling internal DNS resolution between containers
     driver: bridge

@@ -1,4 +1,14 @@
-/*! dashboard.css */
+/**
+ * @file dashboard.css
+ * @description Stylesheet for the Intelligence Agent Dashboard.
+ * Implements a dark-mode split-pane layout featuring KPI summary cards,
+ * a scrollable session list with status badges, and a multi-tabbed session inspector
+ * (chat history, conversation summaries, and JSON model parameters).
+ */
+
+/* ==========================================================================
+   1. Base & Main Dashboard Layout
+   ========================================================================== */
 
 body {
     margin: 0;
@@ -7,6 +17,7 @@ body {
     box-sizing: border-box;
 }
 
+/* Full-viewport dark container with vertical flex flow */
 .dashboard-layout {
     font-family: system-ui, -apple-system, sans-serif;
     background-color: #0f172a;
@@ -20,6 +31,9 @@ body {
     border-radius: 12px;
 }
 
+/* ==========================================================================
+   2. Top Header & Live Status Controls
+   ========================================================================== */
 
 .dashboard-header {
     display: flex;
@@ -30,8 +44,12 @@ body {
     border-bottom: 1px solid #1e293b;
 }
 
-.dashboard-header h1 { margin: 0 0 0.25rem 0; font-size: 1.5rem; }
+.dashboard-header h1 {
+    margin: 0 0 0.25rem 0;
+    font-size: 1.5rem;
+}
 
+/* Pill badge displaying the active base LLM model */
 .badge-model {
     background: #1e293b;
     padding: 0.25rem 0.6rem;
@@ -40,8 +58,13 @@ body {
     color: #94a3b8;
 }
 
-.header-actions { display: flex; align-items: center; gap: 1rem; }
+.header-actions {
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+}
 
+/* Real-time SSE connection indicator */
 .live-indicator {
     display: flex;
     align-items: center;
@@ -50,6 +73,7 @@ body {
     color: #10b981;
 }
 
+/* Animated pulsing green dot for live connection feedback */
 .pulse-dot {
     width: 8px;
     height: 8px;
@@ -64,6 +88,7 @@ body {
     100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
 }
 
+/* Manual refresh action button */
 .btn-refresh {
     background: #3b82f6;
     color: white;
@@ -73,9 +98,16 @@ body {
     cursor: pointer;
     font-weight: 500;
 }
-.btn-refresh:disabled { opacity: 0.6; cursor: not-allowed; }
 
-/* KPIs */
+.btn-refresh:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+/* ==========================================================================
+   3. KPI Summary Cards
+   ========================================================================== */
+
 .kpi-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
@@ -92,21 +124,35 @@ body {
     border: 1px solid #334155;
 }
 
-.kpi-title { font-size: 0.85rem; color: #94a3b8; margin-bottom: 0.35rem; }
-.kpi-value { font-size: 1.85rem; font-weight: 700; }
+.kpi-title {
+    font-size: 0.85rem;
+    color: #94a3b8;
+    margin-bottom: 0.35rem;
+}
+
+.kpi-value {
+    font-size: 1.85rem;
+    font-weight: 700;
+}
+
 .text-green { color: #10b981; }
 .text-muted { color: #64748b; }
 
-/* WORKSPACE */
+/* ==========================================================================
+   4. Main Split Workspace & Sessions List Panel
+   ========================================================================== */
+
+/* Two-column grid: fixed-width left sidebar (430px) and fluid inspector panel */
 .main-workspace {
     display: grid;
     grid-template-columns: 430px 1fr;
     gap: 1.5rem;
     flex: 1;
-    min-height: 0;
+    min-height: 0; /* Allows child flex containers to scroll properly */
 }
 
-.sessions-panel, .chat-inspector {
+.sessions-panel,
+.chat-inspector {
     background: #1e293b;
     border-radius: 10px;
     border: 1px solid #334155;
@@ -116,6 +162,7 @@ body {
     min-height: 0;
 }
 
+/* Top navigation tabs for switching between In-Memory and Expired sessions */
 .tabs {
     display: flex;
     border-bottom: 1px solid #334155;
@@ -137,6 +184,7 @@ body {
     background: rgba(59, 130, 246, 0.05);
 }
 
+/* Scrollable container for session cards */
 .session-list {
     padding: 1rem;
     overflow-y: auto;
@@ -147,6 +195,7 @@ body {
     flex: 1;
 }
 
+/* Individual session card */
 .session-item {
     background: #0f172a;
     padding: 1rem;
@@ -156,8 +205,14 @@ body {
     transition: border-color 0.2s;
 }
 
-.session-item:hover { border-color: #64748b; }
-.session-item.selected { border-color: #3b82f6; background: #172554; }
+.session-item:hover {
+    border-color: #64748b;
+}
+
+.session-item.selected {
+    border-color: #3b82f6;
+    background: #172554;
+}
 
 .session-item-header {
     display: flex;
@@ -167,6 +222,7 @@ body {
     margin-bottom: 0.6rem;
 }
 
+/* Application origin and timestamp row */
 .session-item-app-info {
     display: flex;
     justify-content: space-between;
@@ -191,6 +247,7 @@ body {
     flex-shrink: 0;
 }
 
+/* Monospace session identifier with aggressive wrapping for long UUIDs */
 .session-id {
     font-weight: 700;
     font-family: monospace;
@@ -202,6 +259,7 @@ body {
     min-width: 0;
 }
 
+/* Status indicator pills (Active, Idle, Expired) */
 .status-pill {
     flex-shrink: 0;
     font-size: 0.75rem;
@@ -209,10 +267,23 @@ body {
     border-radius: 999px;
     font-weight: 600;
 }
-.status-active { background: rgba(16, 185, 129, 0.2); color: #34d399; }
-.status-idle { background: rgba(148, 163, 184, 0.2); color: #cbd5e1; }
-.status-expired { background: rgba(239, 68, 68, 0.2); color: #f87171; }
 
+.status-active {
+    background: rgba(16, 185, 129, 0.2);
+    color: #34d399;
+}
+
+.status-idle {
+    background: rgba(148, 163, 184, 0.2);
+    color: #cbd5e1;
+}
+
+.status-expired {
+    background: rgba(239, 68, 68, 0.2);
+    color: #f87171;
+}
+
+/* Model name and message count row */
 .session-item-meta {
     display: flex;
     justify-content: space-between;
@@ -221,7 +292,12 @@ body {
     margin-bottom: 0.5rem;
 }
 
-.session-item-tags { display: flex; gap: 0.4rem; }
+/* Model type and execution mode tags */
+.session-item-tags {
+    display: flex;
+    gap: 0.4rem;
+}
+
 .tag {
     background: #1e293b;
     padding: 0.15rem 0.45rem;
@@ -230,7 +306,10 @@ body {
     color: #cbd5e1;
 }
 
-/* INSPECTOR CHAT */
+/* ==========================================================================
+   5. Session Inspector & Chat Thread
+   ========================================================================== */
+
 .inspector-header {
     padding: 1rem 1.5rem;
     border-bottom: 1px solid #334155;
@@ -238,8 +317,17 @@ body {
     justify-content: space-between;
     align-items: center;
 }
-.inspector-header h2 { margin: 0; font-size: 1.15rem; }
-.inspector-subtitle { margin: 0.25rem 0 0 0; font-size: 0.85rem; color: #94a3b8; }
+
+.inspector-header h2 {
+    margin: 0;
+    font-size: 1.15rem;
+}
+
+.inspector-subtitle {
+    margin: 0.25rem 0 0 0;
+    font-size: 0.85rem;
+    color: #94a3b8;
+}
 
 .btn-close {
     background: transparent;
@@ -249,6 +337,7 @@ body {
     cursor: pointer;
 }
 
+/* Highlighted callout box for the active system prompt */
 .system-prompt-box {
     background: #0f172a;
     margin: 1rem 1.5rem 0 1.5rem;
@@ -257,8 +346,13 @@ body {
     border-radius: 4px;
     font-size: 0.85rem;
 }
-.system-prompt-box p { margin: 0.35rem 0 0 0; color: #cbd5e1; }
 
+.system-prompt-box p {
+    margin: 0.35rem 0 0 0;
+    color: #cbd5e1;
+}
+
+/* Scrollable conversation message thread */
 .chat-messages {
     padding: 1.5rem;
     overflow-y: auto;
@@ -277,12 +371,14 @@ body {
     white-space: pre-wrap;
 }
 
+/* Right-aligned user message bubble */
 .message-bubble.user {
     background: #2563eb;
     color: white;
     align-self: flex-end;
 }
 
+/* Left-aligned AI assistant message bubble */
 .message-bubble.assistant {
     background: #0f172a;
     border: 1px solid #334155;
@@ -297,7 +393,9 @@ body {
     font-weight: 600;
 }
 
-.inspector-placeholder, .empty-state {
+/* Centered placeholder for empty states */
+.inspector-placeholder,
+.empty-state {
     display: flex;
     align-items: center;
     justify-content: center;
@@ -307,7 +405,10 @@ body {
     padding: 2rem;
 }
 
-/* INSPECTOR SUB-TABS */
+/* ==========================================================================
+   6. Inspector Sub-Tabs (Chat, Summaries, Parameters)
+   ========================================================================== */
+
 .inspector-tabs {
     display: flex;
     background: #0f172a;
@@ -343,7 +444,10 @@ body {
     flex: 1;
 }
 
-/* SUMMARY CARDS */
+/* ==========================================================================
+   7. Summary Cards & JSON Parameter Viewer
+   ========================================================================== */
+
 .summary-list {
     display: flex;
     flex-direction: column;
@@ -377,13 +481,13 @@ body {
     white-space: pre-wrap;
 }
 
-/* JSON PARAMETER VIEWER */
 .params-header {
     font-size: 0.85rem;
     color: #94a3b8;
     margin-bottom: 0.75rem;
 }
 
+/* Monospace code block for displaying active model parameter overrides */
 .json-viewer {
     background: #090d16;
     border: 1px solid #334155;
@@ -395,4 +499,50 @@ body {
     line-height: 1.5;
     overflow-x: auto;
     margin: 0;
+}
+
+/* ==========================================================================
+   8. Session Termination Buttons (Individual & Bulk)
+   ========================================================================== */
+
+.btn-close-session {
+    background-color: #fee2e2;
+    color: #dc2626;
+    border: 1px solid #fca5a5;
+    border-radius: 4px;
+    padding: 2px 8px;
+    font-size: 0.75rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.15s;
+}
+
+.btn-close-session:hover:not(:disabled) {
+    background-color: #fecaca;
+}
+
+.btn-close-session:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+.btn-close-all {
+    background-color: #dc2626;
+    color: #ffffff;
+    border: 1px solid #b91c1c;
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-size: 0.85rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.15s;
+}
+
+.btn-close-all:hover:not(:disabled) {
+    background-color: #b91c1c;
+}
+
+.btn-close-all:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
 }
