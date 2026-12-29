@@ -2,6 +2,8 @@
 
 # Intelligence Agent REST API Documentation
 
+> **Language / Idioma:** [English](README.md) | [Español](README.es.md)
+
 A stateful RESTful API built on Node.js and Express for orchestrating AI agent sessions. It manages conversation lifecycles, dynamic context window compression, custom model configuration, inactivity timeouts, and dual persistence (MongoDB + local `.txt` audit logs) across **Ollama** and **LiteLLM** GPU pools.
 
 ---
@@ -9,7 +11,7 @@ A stateful RESTful API built on Node.js and Express for orchestrating AI agent s
 ## Table of Contents
 
 - [Core Concepts & Architecture](#core-concepts--architecture)
-  - [Session Lifecycle](#session-lifecycle)
+  - [Session Lifecycle & Sequence Diagrams](#session-lifecycle--sequence-diagrams)
   - [Context Window Operating Modes](#context-window-operating-modes)
   - [Inference Backends & VRAM Scaling](#inference-backends--vram-scaling)
 - [Environment Configuration](#environment-configuration)
@@ -27,10 +29,84 @@ A stateful RESTful API built on Node.js and Express for orchestrating AI agent s
 
 ## Core Concepts & Architecture
 
-### Session Lifecycle
+### Session Lifecycle & Sequence Diagrams
+
 1. **Initialization:** Every interaction begins with `POST /api/init-agent`, which generates a unique `sessionId` (`<base36_timestamp>-<uuidv4>`) stored in an in-memory `Map` and logged in MongoDB (`AI_Config`).
 2. **Inactivity Timer:** Each session starts an unreferenced countdown timer (`TIMEOUT`). Every valid API interaction resets the activity flag. The timer pauses automatically while an LLM inference request is running and resumes upon completion.
 3. **Graceful Closure & Fallback:** When a session expires or is manually closed via `/api/closure-notify`, the controller marks it as disabled in MongoDB (with up to 3 automatic retries), writes an audit backup to `logs/<sessionId>.txt`, frees RAM, and archives lightweight metadata into `expiredSessions`.
+
+#### 1. End-to-End Session Lifecycle Flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Client
+    participant API as IAgentController
+    participant Timer as Inactivity Timer
+    participant DB as MongoDB (AI_Config / AI_Data)
+    participant LLM as Ollama / LiteLLM
+    participant Disk as Local Logs (.txt)
+
+    Client->>API: POST /api/init-agent { mode, appName }
+    API->>API: Generate sessionId & store in RAM Map
+    API->>Timer: Start countdown (TIMEOUT)
+    API->>DB: insertConfigEntry (initAgent)
+    API-->>Client: 200 OK { sessionId }
+
+    Client->>API: POST /api/send-message { sessionId, message, type }
+    API->>Timer: Pause timer during inference
+    API->>DB: insertDataEntry (role: "user")
+    API->>LLM: #runChat() or #runGenerate()
+    LLM-->>API: Model response
+    API->>DB: insertDataEntry (role: "assistant")
+    API->>Timer: Resume countdown (TIMEOUT)
+    API-->>Client: 200 OK { answer, history }
+
+    alt Manual Closure (POST /api/closure-notify) OR Timeout Expired
+        API->>DB: updateConfigEntry (enabled: false) [up to 3 retries]
+        alt MongoDB Update Succeeded
+            API->>Disk: #saveToTxt() from MongoDB records
+        else MongoDB Failed after 3 Retries
+            API->>Disk: #saveToTxt() using RAM fallback + error details
+        end
+        API->>API: #cleanupMemory() -> Move metadata to expiredSessions
+        API-->>Client: 204 No Content (if manual closure)
+    end
+```
+
+#### 2. Context Window Compression (`Normal` -> `Medium` Incremental Summarization)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Client
+    participant API as IAgentController
+    participant LLM as Ollama / LiteLLM
+
+    Client->>API: POST /api/send-message (mode: "Normal")
+    API->>API: Append user message to session.history
+
+    alt history.length >= NORMAL2MEDIUM (default: 48)
+        API->>API: Auto-upgrade session.mode = "Medium"
+    end
+
+    Note over API: On subsequent turns in "Medium" mode...
+    Client->>API: POST /api/send-message (mode: "Medium")
+    API->>API: Slice unsummarized activeMessages
+
+    alt activeMessages.length >= MEDIUM_SIZE (default: 24)
+        API->>API: Split older half vs. recent half (keepCount = MEDIUM_SIZE / 2)
+        API->>LLM: #runGenerate() -> Condense older messages + previousSummary
+        LLM-->>API: Updated summaryText
+        API->>API: Update session.resum { text, count }
+        API->>LLM: #runChat() -> [systemPrompt, <conversation_summary>, ...recentMessages]
+    else Below MEDIUM_SIZE threshold
+        API->>LLM: #runChat() -> [systemPrompt, <conversation_summary> (if any), ...activeMessages]
+    end
+
+    LLM-->>API: Assistant response
+    API-->>Client: 200 OK { answer, history }
+```
 
 ### Context Window Operating Modes
 Applies to `type: "chat"` requests in `/api/send-message`:
@@ -404,7 +480,9 @@ All endpoints follow a standardized JSON error format when validation fails, a s
 ```
 
 
-=====================================================================================================
+
+====================================================================================
+
 
 
 
@@ -419,7 +497,7 @@ API REST con gestión de estado desarrollada en Node.js y Express para la orques
 ## Tabla de Contenidos
 
 - [Conceptos Clave y Arquitectura](#conceptos-clave-y-arquitectura)
-  - [Ciclo de Vida de una Sesión](#ciclo-de-vida-de-una-sesión)
+  - [Ciclo de Vida de una Sesión y Diagramas de Secuencia](#ciclo-de-vida-de-una-sesión-y-diagramas-de-secuencia)
   - [Modos de Operación de Ventana de Contexto](#modos-de-operación-de-ventana-de-contexto)
   - [Proveedores de Inferencia y Escalado de VRAM](#proveedores-de-inferencia-y-escalado-de-vram)
 - [Variables de Entorno](#variables-de-entorno)
@@ -437,10 +515,84 @@ API REST con gestión de estado desarrollada en Node.js y Express para la orques
 
 ## Conceptos Clave y Arquitectura
 
-### Ciclo de Vida de una Sesión
+### Ciclo de Vida de una Sesión y Diagramas de Secuencia
+
 1. **Inicialización:** Toda interacción comienza llamando a `POST /api/init-agent`, que genera un identificador único `sessionId` (`<timestamp_base36>-<uuidv4>`), lo almacena en un `Map` en memoria RAM y registra la sesión en MongoDB (`AI_Config`).
 2. **Temporizador de Inactividad:** Cada sesión inicia un temporizador no bloqueante (`TIMEOUT`). Cada petición válida marca actividad; durante la inferencia del LLM el temporizador se pausa automáticamente y se reanuda al finalizar.
 3. **Cierre Controlado y Respaldo:** Al expirar el tiempo o cerrarse manualmente mediante `/api/closure-notify`, el controlador marca la sesión como deshabilitada en MongoDB (con hasta 3 reintentos automáticos), guarda un respaldo de auditoría en `logs/<sessionId>.txt`, libera la memoria RAM y archiva los metadatos mínimos en `expiredSessions`.
+
+#### 1. Flujo Completo del Ciclo de Vida de una Sesión
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Cliente
+    participant API as IAgentController
+    participant Timer as Temporizador Inactividad
+    participant DB as MongoDB (AI_Config / AI_Data)
+    participant LLM as Ollama / LiteLLM
+    participant Disk as Logs Locales (.txt)
+
+    Cliente->>API: POST /api/init-agent { mode, appName }
+    API->>API: Genera sessionId y guarda estado en RAM (Map)
+    API->>Timer: Inicia cuenta atrás (TIMEOUT)
+    API->>DB: insertConfigEntry (initAgent)
+    API-->>Cliente: 200 OK { sessionId }
+
+    Cliente->>API: POST /api/send-message { sessionId, message, type }
+    API->>Timer: Pausa temporizador durante la inferencia
+    API->>DB: insertDataEntry (role: "user")
+    API->>LLM: #runChat() o #runGenerate()
+    LLM-->>API: Respuesta del modelo
+    API->>DB: insertDataEntry (role: "assistant")
+    API->>Timer: Reanuda cuenta atrás (TIMEOUT)
+    API-->>Cliente: 200 OK { answer, history }
+
+    alt Cierre Manual (POST /api/closure-notify) O Expiración por Timeout
+        API->>DB: updateConfigEntry (enabled: false) [hasta 3 reintentos]
+        alt Actualización en MongoDB Exitosa
+            API->>Disk: #saveToTxt() desde registros de MongoDB
+        else Fallo en MongoDB tras 3 Reintentos
+            API->>Disk: #saveToTxt() usando respaldo en RAM + detalle del error
+        end
+        API->>API: #cleanupMemory() -> Mueve metadatos a expiredSessions
+        API-->>Cliente: 204 No Content (si fue cierre manual)
+    end
+```
+
+#### 2. Compresión de Ventana de Contexto (`Normal` -> Resumen Incremental `Medium`)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Cliente
+    participant API as IAgentController
+    participant LLM as Ollama / LiteLLM
+
+    Cliente->>API: POST /api/send-message (mode: "Normal")
+    API->>API: Añade mensaje del usuario a session.history
+
+    alt history.length >= NORMAL2MEDIUM (por defecto: 48)
+        API->>API: Escala automáticamente session.mode = "Medium"
+    end
+
+    Note over API: En los siguientes turnos en modo "Medium"...
+    Cliente->>API: POST /api/send-message (mode: "Medium")
+    API->>API: Filtra mensajes activos aún no resumidos (activeMessages)
+
+    alt activeMessages.length >= MEDIUM_SIZE (por defecto: 24)
+        API->>API: Divide mitad antigua vs. mitad reciente (keepCount = MEDIUM_SIZE / 2)
+        API->>LLM: #runGenerate() -> Condensa mensajes antiguos + previousSummary
+        LLM-->>API: Nuevo summaryText actualizado
+        API->>API: Actualiza session.resum { text, count }
+        API->>LLM: #runChat() -> [systemPrompt, <conversation_summary>, ...recentMessages]
+    else Por debajo del umbral MEDIUM_SIZE
+        API->>LLM: #runChat() -> [systemPrompt, <conversation_summary> (si existe), ...activeMessages]
+    end
+
+    LLM-->>API: Respuesta del asistente
+    API-->>Cliente: 200 OK { answer, history }
+```
 
 ### Modos de Operación de Ventana de Contexto
 Aplica a las peticiones con `type: "chat"` en `/api/send-message`:
@@ -797,7 +949,7 @@ curl -X POST http://localhost:3000/api/export-history \
 
 Todos los endpoints devuelven una estructura JSON estandarizada cuando ocurre un error de validación, sesión expirada/inexistente o fallo de conexión con el motor de IA:
 
-| Código HTTP | Meaning | Causas Habituales |
+| Código HTTP | Significado | Causas Habituales |
 | :--- | :--- | :--- |
 | **`400 Bad Request`** | Falta un parámetro obligatorio | Omisión de `sessionId` en `/api/export-history`. |
 | **`404 Not Found`** | Recurso sin contenido | Intentar exportar el historial de una sesión con `0` mensajes. |
