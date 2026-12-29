@@ -1,6 +1,3 @@
-// Loads environment variables from a secret file named .env into the Node.js process.env object
-require('dotenv').config();
-
 // Import Express.js, the most popular web framework for Node.js.
 const express = require('express');
 

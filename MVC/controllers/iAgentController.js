@@ -43,21 +43,24 @@ const GRAPHICS_POOL = process.env.GRAPHICS_POOL?.toLowerCase().trim() === 'true'
 const EXPIREDSESSIONARRAYLENGTH = Number(process.env.EXPIRED_SESSION_ARRAY_LENGTH) || 999;
 
 
+// Extending EventEmitter in Node.js gives this controller the ability to emit and listen for its own events using .emit() and .on()
 class IAgentController extends EventEmitter {
 
     // Working modes...
-    // ContextLess -> Without using conversation history
+    // ContextLess -> Without using conversation history used, for example, for translation applications or rubrics
     // Normal -> Using all message conversation history (default one)
+    //           Option to switch to Medium mode if the conversation grows too large
     // Basic -> Using conversation with basic algorithm difficulty ( Only the last user/assintant messages)
+    //           Suitable for short conversations with quick interaction
     // Medium -> Using conversation with medium algorithm difficulty 
-    //    (Only up to the most recent messages, with each one providing a summary of the preceding ones)
+    //           (Only up to the most recent messages, with each one providing a summary of the preceding ones)
+    //           Eligible for long conversations where a summary is applied to the older messages
     // Advanced -> Using conversation with advanced algorithm difficulty 
-    //    (Based on the Medium schema, but adding an extra request when generating each summary to return additional summary information 
-    //     that is then incorporated into the system prompt)
+    //           (Based on the Medium schema, but adding an extra request when generating each summary to return additional summary information 
+    //            that is then incorporated into the system prompt)
+    //
     // The specified operating mode is now used only for the sendMessage method in chat mode
 
-    // Cached variable to avoid querying /api/tags on every request
-    configCache = null;
 
     constructor() {
 
@@ -129,17 +132,21 @@ class IAgentController extends EventEmitter {
         // Ensure that the 'this' keyword retains its context (referring to the current class)
         // when those functions are executed as callbacks or event handlers.
 
-        // Methods specific to the Intelligence agent
+        // Methods specific to the Intelligence agent accessible from endpoints from external applications
         this.sendMessage = this.sendMessage.bind(this);
         this.initAgent = this.initAgent.bind(this);
         this.createCustomModel = this.createCustomModel.bind(this);
         this.fixModelSystem = this.fixModelSystem.bind(this);
         this.expiredSessionConsult = this.expiredSessionConsult.bind(this);
         this.closureNotify = this.closureNotify.bind(this);
+
+
+        // Methods specific to the Intelligence agent, accessible from other classes within the same Intelligence Agent REST API project
         this.getDashboardStats = this.getDashboardStats.bind(this);
         this.getExpiredSessionInfo = this.getExpiredSessionInfo.bind(this);
 
-        // Methods related to accessing the MongoDB database, specifically its two collections: AI_Config and AI_Data
+
+        // Methods related to accessing the MongoDB database, accessible from other classes within the same Intelligence Agent REST API project
         this.insertDataEntry = this.insertDataEntry.bind(this);
         this.insertConfigEntry = this.insertConfigEntry.bind(this);
         this.updateConfigEntry = this.updateConfigEntry.bind(this);
@@ -149,10 +156,20 @@ class IAgentController extends EventEmitter {
         this.selectAllDataEntry = this.selectAllDataEntry.bind(this);
     }
 
+
+
+
+
     // PRIVATE METHODS...
 
 
-    // Notify the rest of the application when the dashboard data has changed
+    /**
+    * Emits the current dashboard statistics to notify subscribed listeners.
+    *
+    * @private
+    * @fires IAgentController#statsUpdated
+    * @returns {void}
+    */
     #notifyDashboard() {
         this.emit('statsUpdated', this.getDashboardStats());
     }

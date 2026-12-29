@@ -5,11 +5,10 @@
 require('dotenv').config();
 
 
-// Module dependencies.
+// Module dependencies
 var app = require('../app');
-var debug = require('debug')('mi-servidor:server');
 var http = require('http');
-var connectDB = require('../config/database'); // Ajusta esta ruta si tu carpeta config está en otro lugar
+var connectDB = require('../config/database');
 
 
 // Get port from environment and store in Express.

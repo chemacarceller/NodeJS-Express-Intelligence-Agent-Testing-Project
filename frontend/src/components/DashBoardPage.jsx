@@ -167,6 +167,7 @@ export default function DashBoardPage() {
      * on component mount and cleans up the connection on unmount.
      */
     useEffect(() => {
+        
         const eventSource = new EventSource('/dashboard/stream');
 
         // Parse and apply incoming live statistics payloads
