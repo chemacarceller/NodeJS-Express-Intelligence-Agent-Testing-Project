@@ -488,8 +488,6 @@ All endpoints follow a standardized JSON error format when validation fails, a s
 
 # Documentación de la API REST — Intelligence Agent
 
-> **Idioma / Language:** [English](README.md) | [Español](README.es.md)
-
 API REST con gestión de estado desarrollada en Node.js y Express para la orquestación de sesiones de agentes de Inteligencia Artificial. Administra el ciclo de vida de las conversaciones, compresión dinámica de ventanas de contexto, creación y ajuste de modelos personalizados, temporizadores de inactividad y persistencia dual (MongoDB + archivos locales de auditoría `.txt`) sobre **Ollama** o pools de GPUs mediante **LiteLLM**.
 
 ---
