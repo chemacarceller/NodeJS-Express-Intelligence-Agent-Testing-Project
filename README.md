@@ -2,8 +2,6 @@
 
 # Intelligence Agent REST API Documentation
 
-> **Language / Idioma:** [English](README.md) | [Español](README.es.md)
-
 A stateful RESTful API built on Node.js and Express for orchestrating AI agent sessions. It manages conversation lifecycles, dynamic context window compression, custom model configuration, inactivity timeouts, and dual persistence (MongoDB + local `.txt` audit logs) across **Ollama** and **LiteLLM** GPU pools.
 
 ---
