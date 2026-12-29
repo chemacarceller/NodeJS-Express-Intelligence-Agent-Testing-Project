@@ -1,518 +1,816 @@
 # NodeJS-Express-Intelligence-Agent-Testing-Project
 
-# Ollama Session Monitor & AI Agent REST API
+# Intelligence Agent REST API Documentation
 
-REST API and real-time Server-Sent Events (SSE) platform built on **Node.js** and **Express** to orchestrate Ollama AI agent sessions, custom model configurations, message exchanges, and live session monitoring.
+> **Language / Idioma:** [English](README.md) | [Español](README.es.md)
+
+A stateful RESTful API built on Node.js and Express for orchestrating AI agent sessions. It manages conversation lifecycles, dynamic context window compression, custom model configuration, inactivity timeouts, and dual persistence (MongoDB + local `.txt` audit logs) across **Ollama** and **LiteLLM** GPU pools.
 
 ---
 
 ## Table of Contents
 
-- [Overview](#overview)
-- [Architecture & Modules](#architecture--modules)
-- [AI Agent REST API (`/api`)](#ai-agent-rest-api-api)
-  - [1. Initialize Agent Session](#1-initialize-agent-session)
-  - [2. Send Message to Agent](#2-send-message-to-agent)
-  - [3. Create Custom Model](#3-create-custom-model)
-  - [4. Fix / Update Model System Prompt](#4-fix--update-model-system-prompt)
-  - [5. Consult Expired Session](#5-consult-expired-session)
-  - [6. Session Closure Notification](#6-session-closure-notification)
-- [Dashboard & Real-Time Monitor (`DashBoardController`)](#dashboard--real-time-monitor-dashboardcontroller)
-  - [1. Render Dashboard View](#1-render-dashboard-view)
-  - [2. Real-Time Stats Stream (SSE)](#2-real-time-stats-stream-sse)
-  - [3. Get Expired Session History](#3-get-expired-session-history)
-  - [4. Close Single Session](#4-close-single-session)
-  - [5. Close Multiple Sessions (Batch)](#5-close-multiple-sessions-batch)
-- [Security & Implementation Notes](#security--implementation-notes)
-- [Integration Example](#integration-example)
+- [Core Concepts & Architecture](#core-concepts--architecture)
+  - [Session Lifecycle](#session-lifecycle)
+  - [Context Window Operating Modes](#context-window-operating-modes)
+  - [Inference Backends & VRAM Scaling](#inference-backends--vram-scaling)
+- [Environment Configuration](#environment-configuration)
+- [API Endpoints Reference](#api-endpoints-reference)
+  - [1. Initialize Agent Session (`POST /api/init-agent`)](#1-initialize-agent-session)
+  - [2. Send Message (`POST /api/send-message`)](#2-send-message)
+  - [3. Create Custom Model (`POST /api/create-custom-model`)](#3-create-custom-model)
+  - [4. Fix / Update Model System (`POST /api/fix-model-system`)](#4-fix--update-model-system)
+  - [5. Consult Expired Session (`POST /api/expired-session-consult`)](#5-consult-expired-session)
+  - [6. Close Active Sessions (`POST /api/closure-notify`)](#6-close-active-sessions)
+  - [7. Export Conversation History (`POST /api/export-history`)](#7-export-conversation-history)
+- [Error Handling](#error-handling)
 
 ---
 
-## Overview
+## Core Concepts & Architecture
 
-This project combines two core layers to interact with **Ollama** and monitor active workloads:
+### Session Lifecycle
+1. **Initialization:** Every interaction begins with `POST /api/init-agent`, which generates a unique `sessionId` (`<base36_timestamp>-<uuidv4>`) stored in an in-memory `Map` and logged in MongoDB (`AI_Config`).
+2. **Inactivity Timer:** Each session starts an unreferenced countdown timer (`TIMEOUT`). Every valid API interaction resets the activity flag. The timer pauses automatically while an LLM inference request is running and resumes upon completion.
+3. **Graceful Closure & Fallback:** When a session expires or is manually closed via `/api/closure-notify`, the controller marks it as disabled in MongoDB (with up to 3 automatic retries), writes an audit backup to `logs/<sessionId>.txt`, frees RAM, and archives lightweight metadata into `expiredSessions`.
 
-1. **AI Agent API (`iAgentRoutes` + `iAgentController`):** Exposes `/api/*` endpoints to initialize stateful agent sessions, send prompts, build custom Ollama models (`Modelfile`), update system instructions, and archive closed or expired sessions.
-2. **Session Monitor (`DashBoardController`):** Provides server-rendered dashboard views, zero-polling **Server-Sent Events (SSE)** for real-time metrics, and administrative session closure controls.
+### Context Window Operating Modes
+Applies to `type: "chat"` requests in `/api/send-message`:
 
----
-
-## Architecture & Modules
-
-| Module | Path | Description |
+| Mode | Description | Best Use Case |
 | :--- | :--- | :--- |
-| `iAgentRoutes` | `./routes/iAgentRoutes.js` | Express router mounting all `/api/*` endpoints and preserving controller `this` context via arrow wrappers. |
-| `iAgentController` | `../MVC/controllers/iAgentController` | Core controller managing Ollama agent lifecycles, message history, custom models, and emitting `statsUpdated` events. |
-| `DashBoardController` | `../MVC/controllers/dashBoardController` | Controller handling dashboard HTML rendering, SSE streams, and admin session actions. |
-| `DashBoardService` | `../services/dashboardService` | Service layer supporting dashboard data and business operations. |
+| **`Normal`** *(default)* | Sends the entire conversation history. Automatically upgrades the session to `Medium` mode once message count reaches `NORMAL2MEDIUM` (default: `48`). | Standard multi-turn conversations. |
+| **`ContextLess`** | Sends only the latest user message without any prior history. | Single-shot tasks, translations, or grading rubrics. |
+| **`Basic`** | Sliding window preserving the `system` prompt (if set) plus the last `BASIC_SIZE` messages (default: `32`). | Fast, short-context interactions. |
+| **`Medium`** | Incremental summarization. Once active messages reach `MEDIUM_SIZE` (default: `24`), the older half is condensed via LLM into a `<conversation_summary>` system block while keeping recent messages intact. | Long-running conversations requiring memory efficiency. |
+| **`Advanced`** | *(Reserved / In Development)* Extended summarization pipeline with dynamic system prompt context extraction. | Complex multi-stage agent workflows. |
+
+### Inference Backends & VRAM Scaling
+- **Single Ollama Instance (`GRAPHICS_POOL=false`):** Connects directly to a local/remote Ollama server and supports dynamic model creation via `/api/create-custom-model`.
+- **GPU Pool via LiteLLM (`GRAPHICS_POOL=true`):** Routes requests through an OpenAI-compatible LiteLLM proxy, normalizing payloads and responses seamlessly.
+- **Automatic `num_ctx` Allocation:** Configured dynamically based on `OLLAMA_VRAM_GB`:
+  - `<= 4 GB` -> `num_ctx: 2048`
+  - `<= 8 GB` -> `num_ctx: 4096`
+  - `> 8 GB` -> `num_ctx: 16384`
 
 ---
 
-## AI Agent REST API (`/api`)
+## Environment Configuration
 
-All endpoints below are defined in `iAgentRoutes.js` and mounted under the `/api` prefix.
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `HOST_OLLAMA` | `127.0.0.1` | Host IP/domain where Ollama is running. |
+| `PORT_OLLAMA` | `11434` | Port where Ollama is listening. |
+| `OLLAMA_VRAM_GB` | `4` | Available GPU VRAM in GB (determines `num_ctx`). |
+| `DEFAULT_MODEL` | `llama3.2:latest` | Default LLM model assigned when none is specified. |
+| `GRAPHICS_POOL` | `false` | Set to `true` to route inference through LiteLLM instead of Ollama. |
+| `LITELLM_URL` | `http://localhost:4000/v1` | Base URL for the LiteLLM OpenAI-compatible proxy. |
+| `LITELLM_MASTER_KEY` | `""` | API key for authenticating against LiteLLM. |
+| `TIMEOUT` | `999999` | Session inactivity timeout in milliseconds. |
+| `BASIC_SIZE` | `32` | Number of recent messages retained in `Basic` mode. |
+| `NORMAL2MEDIUM` | `48` | Message count threshold to auto-upgrade `Normal` to `Medium`. |
+| `MEDIUM_SIZE` | `24` | Active message threshold to trigger incremental summarization in `Medium`. |
+| `EXPIRED_SESSION_ARRAY_LENGTH` | `999` | Maximum number of expired session metadata entries kept in RAM. |
+
+---
+
+## API Endpoints Reference
+
+All endpoints are mounted under the `/api` prefix, accept `application/json`, and use the HTTP `POST` method.
+
+---
 
 ### 1. Initialize Agent Session
 
-Initializes a new AI agent session with a target Ollama model, system prompt, and runtime parameters.
+Creates a new AI agent session, initializes the required inference client (`Ollama` or `LiteLLM`), starts the inactivity timer, and registers the session in MongoDB.
 
-- **Endpoint:** `POST /api/init-agent`
-- **Handler:** `iAgentController.initAgent(req, res)`
-- **Example Request Body (`application/json`):**
-  ```json
-  {
-    "sessionId": "sess_12345",
-    "model": "llama3",
-    "system": "You are a helpful technical assistant.",
-    "parameters": {
-      "temperature": 0.7
-    }
-  }
-  ```
+- **URL:** `/api/init-agent`
+- **Method:** `POST`
+
+#### Request Body Parameters
+
+| Parameter | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `mode` | `string` | **Yes** | — | Context window mode: `"Normal"`, `"ContextLess"`, `"Basic"`, `"Medium"`, or `"Advanced"`. |
+| `appName` | `string` | **Yes** | — | Identifier of the client application initializing the agent. |
+| `model` | `string` | No | `DEFAULT_MODEL` | LLM model identifier to bind to this session. |
+| `GROQ` | `boolean` | No | `false` | Flag indicating whether the session targets Groq *(currently reserved)*. |
+
+#### Example Request
+
+```bash
+curl -X POST http://localhost:3000/api/init-agent \
+  -H "Content-Type: application/json" \
+  -d '{
+    "mode": "Normal",
+    "appName": "customer-support-bot",
+    "model": "llama3.2:latest"
+  }'
+```
+
+#### Success Response (`200 OK`)
+
+```json
+{
+  "success": true,
+  "sessionId": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000",
+  "message": "Agent initialized successfully"
+}
+```
 
 ---
 
-### 2. Send Message to Agent
+### 2. Send Message
 
-Sends a user prompt/message to an active AI agent session and returns the generated response.
+Sends a prompt or chat message to an active session, applies the configured context window logic, persists messages in MongoDB (`AI_Data`), and returns the model's response.
 
-- **Endpoint:** `POST /api/send-message`
-- **Handler:** `iAgentController.sendMessage(req, res)`
-- **Example Request Body (`application/json`):**
-  ```json
-  {
-    "sessionId": "sess_12345",
-    "message": "Explain how Server-Sent Events work in Node.js."
-  }
-  ```
+- **URL:** `/api/send-message`
+- **Method:** `POST`
+
+#### Request Body Parameters
+
+| Parameter | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `sessionId` | `string` | **Yes** | — | Active session identifier obtained from `/api/init-agent`. |
+| `message` | `string` | **Yes** | — | Non-empty user input text. |
+| `type` | `string` | **Yes** | — | Execution mode: `"chat"` (conversational history) or `"generate"` (single completion). |
+| `promptWrapper` | `string` | **Conditional** | — | **Required when `type` is `"generate"`.** Template string containing `{{message}}` as placeholder. |
+| `model` | `string` | No | `session.model` | Optional per-request model override. |
+
+#### Example Request (`chat` mode)
+
+```bash
+curl -X POST http://localhost:3000/api/send-message \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sessionId": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000",
+    "type": "chat",
+    "message": "Hello! Can you summarize our refund policy?"
+  }'
+```
+
+#### Example Request (`generate` mode)
+
+```bash
+curl -X POST http://localhost:3000/api/send-message \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sessionId": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000",
+    "type": "generate",
+    "promptWrapper": "Translate the following text to French:\n\n{{message}}",
+    "message": "Good morning, how can I help you?"
+  }'
+```
+
+#### Success Response (`200 OK`)
+
+```json
+{
+  "success": true,
+  "message": "Message sent successfully",
+  "history": [
+    {
+      "role": "user",
+      "content": "Hello! Can you summarize our refund policy?"
+    },
+    {
+      "role": "assistant",
+      "content": "Sure! Customers can request a full refund within 30 days of purchase..."
+    }
+  ],
+  "answer": "Sure! Customers can request a full refund within 30 days of purchase..."
+}
+```
 
 ---
 
 ### 3. Create Custom Model
 
-Creates a custom model configuration or `Modelfile` definition in Ollama.
+Builds a new custom Modelfile derivative directly inside Ollama and reassigns the active session to use this newly created model.
 
-- **Endpoint:** `POST /api/create-custom-model`
-- **Handler:** `iAgentController.createCustomModel(req, res)`
-- **Example Request Body (`application/json`):**
-  ```json
-  {
-    "model": "custom-assistant",
-    "from": "llama3",
-    "system": "You are a concise code reviewer.",
+> **Note:** This endpoint is **disabled** when `GRAPHICS_POOL=true` (LiteLLM mode) and will return an error.
+
+- **URL:** `/api/create-custom-model`
+- **Method:** `POST`
+
+#### Request Body Parameters
+
+| Parameter | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `sessionId` | `string` | **Yes** | — | Active session identifier. |
+| `modelName` | `string` | **Yes** | — | Name to assign to the newly created Ollama model. |
+| `from` | `string` | No | `DEFAULT_MODEL` | Base model from which the custom model inherits. |
+| `system` | `string` | No | `""` | Embedded system prompt baked into the Ollama model. |
+| `parameters` | `object \| string` | No | `""` | Model runtime parameters (e.g., `temperature`, `top_p`, `num_predict`). |
+
+#### Example Request
+
+```bash
+curl -X POST http://localhost:3000/api/create-custom-model \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sessionId": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000",
+    "modelName": "legal-assistant-v1",
+    "from": "llama3.2:latest",
+    "system": "You are a strict legal compliance assistant. Answer concisely.",
     "parameters": {
-      "temperature": 0.5
+      "temperature": 0.1
     }
-  }
-  ```
+  }'
+```
+
+#### Success Response (`200 OK`)
+
+```json
+{
+  "success": true,
+  "message": "Model created successfully."
+}
+```
 
 ---
 
-### 4. Fix / Update Model System Prompt
+### 4. Fix / Update Model System
 
-Updates or repairs the system prompt or configuration of an existing model session.
+Dynamically updates the in-memory `system` prompt and inference `parameters` of an active session without creating a new Ollama model on disk. Compatible with both **Ollama** and **LiteLLM** (`GRAPHICS_POOL=true`).
 
-- **Endpoint:** `POST /api/fix-model-system`
-- **Handler:** `iAgentController.fixModelSystem(req, res)`
-- **Example Request Body (`application/json`):**
-  ```json
-  {
-    "sessionId": "sess_12345",
-    "system": "Updated system instructions for the active session."
-  }
-  ```
+- **URL:** `/api/fix-model-system`
+- **Method:** `POST`
+
+#### Request Body Parameters
+
+| Parameter | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `sessionId` | `string` | **Yes** | — | Active session identifier. |
+| `system` | `string` | No | `""` | System prompt injected at index `0` of the conversation history. |
+| `parameters` | `object` | No | `{}` | Runtime inference parameters merged into subsequent LLM requests. |
+
+#### Example Request
+
+```bash
+curl -X POST http://localhost:3000/api/fix-model-system \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sessionId": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000",
+    "system": "You are a senior Node.js architect. Always provide code examples.",
+    "parameters": {
+      "temperature": 0.3,
+      "top_k": 40
+    }
+  }'
+```
+
+#### Success Response (`200 OK`)
+
+```json
+{
+  "success": true,
+  "message": "Model fixed successfully."
+}
+```
 
 ---
 
 ### 5. Consult Expired Session
 
-Queries and retrieves stored conversation history or metadata for an expired session via POST payload.
+Checks whether a `sessionId` is still active or has been closed/expired due to inactivity or administrative action.
 
-- **Endpoint:** `POST /api/expired-session-consult`
-- **Handler:** `iAgentController.expiredSessionConsult(req, res)`
-- **Example Request Body (`application/json`):**
-  ```json
-  {
-    "sessionId": "sess_12345"
-  }
-  ```
+- **URL:** `/api/expired-session-consult`
+- **Method:** `POST`
 
----
+#### Request Body Parameters
 
-### 6. Session Closure Notification
+| Parameter | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `sessionId` | `string` | **Yes** | — | Session identifier to verify. |
 
-Notifies the agent controller to close and archive one or more active sessions.
+#### Example Request
 
-- **Endpoint:** `POST /api/closure-notify`
-- **Handler:** `iAgentController.closureNotify(req, res)`
-- **Example Request Body (`application/json`):**
-  ```json
-  {
-    "activeSessionIds": ["sess_101", "sess_102"]
-  }
-  ```
+```bash
+curl -X POST http://localhost:3000/api/expired-session-consult \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sessionId": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000"
+  }'
+```
 
----
+#### Success Responses (`200 OK`)
 
-## Dashboard & Real-Time Monitor (`DashBoardController`)
+**When the session has expired:**
 
-> **Note:** Mount paths for dashboard routes depend on your dashboard router setup (e.g., `/dashboard`).
+```json
+{
+  "success": true,
+  "status": "expired",
+  "msg": "A lack of activity has been detected or the administrator has decided to close the session; you must start over."
+}
+```
 
-### 1. Render Dashboard View
+**When the session is still active:**
 
-Renders the main HTML dashboard template (`dashboardView`) with an XSS-sanitized JSON payload containing initial session statistics.
-
-- **Handler:** `dashboardController.start(req, res, next)`
-- **Suggested Route:** `GET /dashboard`
-- **Response:** `text/html` (`title` and `initialDataJson` template variables)
-
----
-
-### 2. Real-Time Stats Stream (SSE)
-
-Establishes a persistent `text/event-stream` connection. Pushes an initial statistics snapshot upon connection and streams real-time updates whenever `iAgentController` emits `statsUpdated`.
-
-- **Handler:** `dashboardController.stream(req, res)`
-- **Suggested Route:** `GET /dashboard/stream`
-- **Headers:**
-  - `Content-Type: text/event-stream`
-  - `Cache-Control: no-cache`
-  - `Connection: keep-alive`
-- **Event Stream Format:**
-  ```text
-  data: {"activeSessions":3,"totalRequests":42,"modelsInUse":["llama3"]}
-
-  ```
+```json
+{
+  "success": true,
+  "msg": "",
+  "status": "active"
+}
+```
 
 ---
 
-### 3. Get Expired Session History
+### 6. Close Active Sessions
 
-Fetches the parsed archived message history for a specific expired session via URL parameter.
+Sequentially closes one or more active sessions using an internal promise-based mutex queue to prevent race conditions. Updates MongoDB (`enabled: false`), dumps an audit `.txt` file to `logs/`, frees RAM, and registers the sessions as expired.
 
-- **Handler:** `dashboardController.getExpiredSessionInfo(req, res)`
-- **Suggested Route:** `GET /dashboard/expired/:sessionId`
-- **Path Parameters:** `sessionId` *(string, required)*
+- **URL:** `/api/closure-notify`
+- **Method:** `POST`
 
----
+#### Request Body Parameters
 
-### 4. Close Single Session
+| Parameter | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `activeSessionIds` | `string[]` | **Yes** | — | Array of active `sessionId` strings to close. Unknown IDs are safely ignored. |
 
-Marks a single session as inactive in `iAgentController.activity`, normalizes `req.body.activeSessionIds = [sessionId]`, and delegates closure to `iAgentController.closureNotify`.
+#### Example Request
 
-- **Handler:** `dashboardController.closureNotify(req, res)`
-- **Suggested Route:** `POST /dashboard/close/:sessionId`
-- **Path Parameters:** `sessionId` *(string, required)*
+```bash
+curl -X POST http://localhost:3000/api/closure-notify \
+  -H "Content-Type: application/json" \
+  -d '{
+    "activeSessionIds": [
+      "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000",
+      "m9x8k9z4-661f9511-f30c-52e5-b827-557766551111"
+    ]
+  }'
+```
 
----
+#### Success Response (`204 No Content`)
 
-### 5. Close Multiple Sessions (Batch)
-
-Validates `req.body.activeSessionIds` as an array and delegates batch closure to `iAgentController.closureNotify`.
-
-- **Handler:** `dashboardController.closureNotifyAll(req, res)`
-- **Suggested Route:** `POST /dashboard/close-all`
-- **Error Response (`400 Bad Request`):**
-  ```json
-  {
-    "error": "activeSessionIds array is required"
-  }
-  ```
+Returns an empty body with HTTP status `204`.
 
 ---
 
-## Security & Implementation Notes
+### 7. Export Conversation History
 
-- **Instance Context Preservation:** In `iAgentRoutes.js`, every route callback is wrapped in an arrow function (`(req, res) => iAgentController.method(req, res)`) to preserve the `this` binding of the `iAgentController` singleton/instance. Similarly, `DashBoardController` binds `this.start` in its constructor.
-- **XSS Mitigation:** `DashBoardController.start()` escapes `<` characters as `\u003c` inside `initialDataJson` before rendering `dashboardView`.
-- **Listener Cleanup:** `DashBoardController.stream()` unsubscribes from `iAgentController` (`off('statsUpdated', ...)`) when the client closes the HTTP connection (`req.on('close')`).
-- **Centralized Error Forwarding:** Unexpected errors in `DashBoardController.start()` are passed directly to Express error middleware via `next(error)`.
+Formats the current in-memory conversation history of an active session into a human-readable plain text structure ready for client-side download as `<sessionId>.txt`.
+
+- **URL:** `/api/export-history`
+- **Method:** `POST`
+
+#### Request Body Parameters
+
+| Parameter | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `sessionId` | `string` | **Yes** | — | Active session identifier whose history will be exported. |
+
+#### Example Request
+
+```bash
+curl -X POST http://localhost:3000/api/export-history \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sessionId": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000"
+  }'
+```
+
+#### Success Response (`200 OK`)
+
+```json
+{
+  "success": true,
+  "fileName": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000.txt",
+  "content": "Session ID: m9x8k2p1-550e8400-e29b-41d4-a716-446655440000\nExported on: 2026-12-29T19:00:00.000Z\n==================================================\n\n[1] USER:\nHello!\n\n[2] ASSISTANT:\nHi there! How can I help you today?\n"
+}
+```
 
 ---
 
-## Integration Example
+## Error Handling
 
-```javascript
-const express = require('express');
-const iAgentRoutes = require('./routes/iAgentRoutes');
-const DashBoardController = require('./MVC/controllers/dashBoardController');
+All endpoints follow a standardized JSON error format when validation fails, a session is expired/not found, or an upstream inference/database error occurs:
 
-const app = express();
-app.use(express.json());
+| HTTP Status | Meaning | Typical Causes |
+| :--- | :--- | :--- |
+| **`400 Bad Request`** | Missing required input | `sessionId` omitted in `/api/export-history`. |
+| **`404 Not Found`** | Resource has no content | Attempting to export history of a session with `0` messages. |
+| **`500 Internal Server Error`** | Execution or validation failure | Missing required parameters, expired/non-existent `sessionId`, LLM provider connection error, or batch closure failure. |
 
-// Mount AI Agent REST API under /api
-app.use('/api', iAgentRoutes);
+#### Standard Error Payload
 
-// Mount Dashboard & SSE endpoints
-const dashboardController = new DashBoardController();
-app.get('/dashboard', dashboardController.start);
-app.get('/dashboard/stream', (req, res) => dashboardController.stream(req, res));
-app.get('/dashboard/expired/:sessionId', (req, res) => dashboardController.getExpiredSessionInfo(req, res));
-app.post('/dashboard/close/:sessionId', (req, res) => dashboardController.closureNotify(req, res));
-app.post('/dashboard/close-all', (req, res) => dashboardController.closureNotifyAll(req, res));
-
-app.listen(3000, () => {
-    console.log('Ollama AI Agent API & Session Monitor running on port 3000');
-});
+```json
+{
+  "success": false,
+  "error": "Error in Intelligence Agent Module Failed to send the message",
+  "details": "Session has expired"
+}
 ```
 
 
-=========================================================================================
+=====================================================================================================
 
 
 
-# Ollama Session Monitor y API REST de Agentes IA
+# Documentación de la API REST — Intelligence Agent
 
-API REST y plataforma de monitoreo en tiempo real mediante **Server-Sent Events (SSE)** construida con **Node.js** y **Express** para orquestar sesiones de agentes de IA en Ollama, configuraciones de modelos personalizados, intercambio de mensajes y supervisión en vivo.
+> **Idioma / Language:** [English](README.md) | [Español](README.es.md)
+
+API REST con gestión de estado desarrollada en Node.js y Express para la orquestación de sesiones de agentes de Inteligencia Artificial. Administra el ciclo de vida de las conversaciones, compresión dinámica de ventanas de contexto, creación y ajuste de modelos personalizados, temporizadores de inactividad y persistencia dual (MongoDB + archivos locales de auditoría `.txt`) sobre **Ollama** o pools de GPUs mediante **LiteLLM**.
 
 ---
 
 ## Tabla de Contenidos
 
-- [Descripción General](#descripción-general)
-- [Arquitectura y Módulos](#arquitectura-y-módulos)
-- [API REST de Agentes IA (`/api`)](#api-rest-de-agentes-ia-api)
-  - [1. Inicializar Sesión de Agente](#1-inicializar-sesión-de-agente)
-  - [2. Enviar Mensaje al Agente](#2-enviar-mensaje-al-agente)
-  - [3. Crear Modelo Personalizado](#3-crear-modelo-personalizado)
-  - [4. Reparar / Actualizar System Prompt del Modelo](#4-reparar--actualizar-system-prompt-del-modelo)
-  - [5. Consultar Sesión Expirada](#5-consultar-sesión-expirada)
-  - [6. Notificación de Cierre de Sesión](#6-notificación-de-cierre-de-sesión)
-- [Dashboard y Monitor en Tiempo Real (`DashBoardController`)](#dashboard-y-monitor-en-tiempo-real-dashboardcontroller)
-  - [1. Renderizar Vista del Dashboard](#1-renderizar-vista-del-dashboard)
-  - [2. Flujo de Estadísticas en Tiempo Real (SSE)](#2-flujo-de-estadísticas-en-tiempo-real-sse)
-  - [3. Obtener Historial de Sesión Expirada](#3-obtener-historial-de-sesión-expirada)
-  - [4. Cerrar una Sesión Individual](#4-cerrar-una-sesión-individual)
-  - [5. Cerrar Múltiples Sesiones (Lote)](#5-cerrar-múltiples-sesiones-lote)
-- [Seguridad y Notas de Implementación](#seguridad-y-notas-de-implementación)
-- [Ejemplo de Integración](#ejemplo-de-integración)
+- [Conceptos Clave y Arquitectura](#conceptos-clave-y-arquitectura)
+  - [Ciclo de Vida de una Sesión](#ciclo-de-vida-de-una-sesión)
+  - [Modos de Operación de Ventana de Contexto](#modos-de-operación-de-ventana-de-contexto)
+  - [Proveedores de Inferencia y Escalado de VRAM](#proveedores-de-inferencia-y-escalado-de-vram)
+- [Variables de Entorno](#variables-de-entorno)
+- [Referencia de Endpoints de la API](#referencia-de-endpoints-de-la-api)
+  - [1. Inicializar Sesión del Agente (`POST /api/init-agent`)](#1-inicializar-sesión-del-agente)
+  - [2. Enviar Mensaje (`POST /api/send-message`)](#2-enviar-mensaje)
+  - [3. Crear Modelo Personalizado (`POST /api/create-custom-model`)](#3-crear-modelo-personalizado)
+  - [4. Configurar / Actualizar System Prompt (`POST /api/fix-model-system`)](#4-configurar--actualizar-system-prompt)
+  - [5. Consultar Estado de Sesión Expirada (`POST /api/expired-session-consult`)](#5-consultar-estado-de-sesión-expirada)
+  - [6. Notificar Cierre de Sesiones (`POST /api/closure-notify`)](#6-notificar-cierre-de-sesiones)
+  - [7. Exportar Historial de Conversación (`POST /api/export-history`)](#7-exportar-historial-de-conversación)
+- [Manejo de Errores](#manejo-de-errores)
 
 ---
 
-## Descripción General
+## Conceptos Clave y Arquitectura
 
-Este proyecto integra dos capas principales para interactuar con **Ollama** y supervisar las sesiones activas:
+### Ciclo de Vida de una Sesión
+1. **Inicialización:** Toda interacción comienza llamando a `POST /api/init-agent`, que genera un identificador único `sessionId` (`<timestamp_base36>-<uuidv4>`), lo almacena en un `Map` en memoria RAM y registra la sesión en MongoDB (`AI_Config`).
+2. **Temporizador de Inactividad:** Cada sesión inicia un temporizador no bloqueante (`TIMEOUT`). Cada petición válida marca actividad; durante la inferencia del LLM el temporizador se pausa automáticamente y se reanuda al finalizar.
+3. **Cierre Controlado y Respaldo:** Al expirar el tiempo o cerrarse manualmente mediante `/api/closure-notify`, el controlador marca la sesión como deshabilitada en MongoDB (con hasta 3 reintentos automáticos), guarda un respaldo de auditoría en `logs/<sessionId>.txt`, libera la memoria RAM y archiva los metadatos mínimos en `expiredSessions`.
 
-1. **API de Agentes IA (`iAgentRoutes` + `iAgentController`):** Expone endpoints bajo `/api/*` para inicializar sesiones con estado, enviar *prompts*, crear modelos personalizados en Ollama (`Modelfile`), actualizar instrucciones de sistema y archivar sesiones cerradas o expiradas.
-2. **Monitor de Sesiones (`DashBoardController`):** Ofrece vistas renderizadas en servidor, conexiones **Server-Sent Events (SSE)** en tiempo real sin *polling* y controles administrativos para el cierre de sesiones.
+### Modos de Operación de Ventana de Contexto
+Aplica a las peticiones con `type: "chat"` en `/api/send-message`:
 
----
-
-## Arquitectura y Módulos
-
-| Módulo | Ruta | Descripción |
+| Modo | Descripción | Caso de Uso Recomendado |
 | :--- | :--- | :--- |
-| `iAgentRoutes` | `./routes/iAgentRoutes.js` | Enrutador de Express que define los endpoints `/api/*` preservando el contexto `this` del controlador mediante funciones flecha. |
-| `iAgentController` | `../MVC/controllers/iAgentController` | Controlador principal que gestiona el ciclo de vida de agentes en Ollama, historiales, modelos personalizados y emite eventos `statsUpdated`. |
-| `DashBoardController` | `../MVC/controllers/dashBoardController` | Controlador encargado del renderizado HTML del dashboard, flujos SSE y acciones administrativas sobre sesiones. |
-| `DashBoardService` | `../services/dashboardService` | Capa de servicio que respalda las operaciones de datos y lógica de negocio del panel. |
+| **`Normal`** *(por defecto)* | Envía todo el historial de la conversación. Cuando el número de mensajes alcanza `NORMAL2MEDIUM` (por defecto: `48`), la sesión escala automáticamente a modo `Medium`. | Conversaciones estándar de múltiples turnos. |
+| **`ContextLess`** | Envía únicamente el último mensaje del usuario sin historial previo. | Tareas aisladas, traducciones o rúbricas de evaluación. |
+| **`Basic`** | Ventana deslizante que conserva el `system` prompt (si existe) y los últimos `BASIC_SIZE` mensajes (por defecto: `32`). | Interacciones rápidas con contexto acotado. |
+| **`Medium`** | Resumen incremental. Al alcanzar `MEDIUM_SIZE` mensajes activos (por defecto: `24`), la mitad más antigua se condensa mediante el LLM en una etiqueta `<conversation_summary>`, manteniendo intactos los mensajes recientes. | Conversaciones largas que requieren eficiencia de contexto. |
+| **`Advanced`** | *(Reservado / En desarrollo)* Esquema extendido con extracción dinámica de contexto adicional para el *system prompt*. | Flujos de agentes complejos de múltiples etapas. |
+
+### Proveedores de Inferencia y Escalado de VRAM
+- **Instancia Única de Ollama (`GRAPHICS_POOL=false`):** Conecta directamente con un servidor Ollama y habilita la creación dinámica de modelos mediante `/api/create-custom-model`.
+- **Pool de GPUs vía LiteLLM (`GRAPHICS_POOL=true`):** Enruta las peticiones hacia un proxy LiteLLM compatible con OpenAI, normalizando peticiones y respuestas automáticamente.
+- **Cálculo Automático de `num_ctx`:** Se ajusta según el valor de `OLLAMA_VRAM_GB`:
+  - `<= 4 GB` -> `num_ctx: 2048`
+  - `<= 8 GB` -> `num_ctx: 4096`
+  - `> 8 GB` -> `num_ctx: 16384`
 
 ---
 
-## API REST de Agentes IA (`/api`)
+## Variables de Entorno
 
-Todos los endpoints listados a continuación están definidos en `iAgentRoutes.js` y montados bajo el prefijo `/api`.
+| Variable | Por Defecto | Descripción |
+| :--- | :--- | :--- |
+| `HOST_OLLAMA` | `127.0.0.1` | Dirección IP o host donde se ejecuta Ollama. |
+| `PORT_OLLAMA` | `11434` | Puerto de escucha de Ollama. |
+| `OLLAMA_VRAM_GB` | `4` | VRAM disponible en GB (determina el tamaño de `num_ctx`). |
+| `DEFAULT_MODEL` | `llama3.2:latest` | Modelo LLM asignado por defecto si no se especifica otro. |
+| `GRAPHICS_POOL` | `false` | Establecer en `true` para usar un pool de GPUs mediante LiteLLM. |
+| `LITELLM_URL` | `http://localhost:4000/v1` | URL base del proxy LiteLLM compatible con OpenAI. |
+| `LITELLM_MASTER_KEY` | `""` | Clave API de autenticación para LiteLLM. |
+| `TIMEOUT` | `999999` | Tiempo máximo de inactividad de una sesión en milisegundos. |
+| `BASIC_SIZE` | `32` | Cantidad de mensajes recientes conservados en modo `Basic`. |
+| `NORMAL2MEDIUM` | `48` | Umbral de mensajes para cambiar automáticamente de `Normal` a `Medium`. |
+| `MEDIUM_SIZE` | `24` | Umbral de mensajes activos para disparar el resumen incremental en `Medium`. |
+| `EXPIRED_SESSION_ARRAY_LENGTH` | `999` | Límite máximo de metadatos de sesiones expiradas retenidos en RAM. |
 
-### 1. Inicializar Sesión de Agente
+---
 
-Inicializa una nueva sesión de agente IA con su modelo de Ollama, *system prompt* y parámetros de ejecución.
+## Referencia de Endpoints de la API
 
-- **Endpoint:** `POST /api/init-agent`
-- **Controlador:** `iAgentController.initAgent(req, res)`
-- **Ejemplo de Cuerpo de Petición (`application/json`):**
-  ```json
-  {
-    "sessionId": "sess_12345",
-    "model": "llama3",
-    "system": "Eres un asistente técnico útil y preciso.",
-    "parameters": {
-      "temperature": 0.7
+Todos los endpoints están expuestos bajo el prefijo `/api`, aceptan `application/json` y utilizan el método HTTP `POST`.
+
+---
+
+### 1. Inicializar Sesión del Agente
+
+Crea una nueva sesión de agente de IA, inicializa el cliente de inferencia correspondiente (`Ollama` o `LiteLLM`), activa el temporizador de inactividad y registra la sesión en MongoDB.
+
+- **URL:** `/api/init-agent`
+- **Método:** `POST`
+
+#### Parámetros del Body (`JSON`)
+
+| Parámetro | Tipo | Requerido | Por Defecto | Descripción |
+| :--- | :--- | :--- | :--- | :--- |
+| `mode` | `string` | **Sí** | — | Modo de ventana de contexto: `"Normal"`, `"ContextLess"`, `"Basic"`, `"Medium"` o `"Advanced"`. |
+| `appName` | `string` | **Sí** | — | Nombre o identificador de la aplicación cliente que inicia la sesión. |
+| `model` | `string` | No | `DEFAULT_MODEL` | Identificador del modelo LLM asignado a esta sesión. |
+| `GROQ` | `boolean` | No | `false` | Indica si la sesión utilizará el proveedor Groq *(actualmente reservado)*. |
+
+#### Ejemplo de Petición
+
+```bash
+curl -X POST http://localhost:3000/api/init-agent \
+  -H "Content-Type: application/json" \
+  -d '{
+    "mode": "Normal",
+    "appName": "asistente-soporte",
+    "model": "llama3.2:latest"
+  }'
+```
+
+#### Respuesta Exitosa (`200 OK`)
+
+```json
+{
+  "success": true,
+  "sessionId": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000",
+  "message": "Agent initialized successfully"
+}
+```
+
+---
+
+### 2. Enviar Mensaje
+
+Envía un mensaje o *prompt* a una sesión activa, construye el contexto según el modo configurado, guarda los registros en MongoDB (`AI_Data`) y devuelve la respuesta generada por el modelo.
+
+- **URL:** `/api/send-message`
+- **Método:** `POST`
+
+#### Parámetros del Body (`JSON`)
+
+| Parámetro | Tipo | Requerido | Por Defecto | Descripción |
+| :--- | :--- | :--- | :--- | :--- |
+| `sessionId` | `string` | **Sí** | — | Identificador de sesión activa obtenido en `/api/init-agent`. |
+| `message` | `string` | **Sí** | — | Texto de entrada del usuario (no puede estar vacío). |
+| `type` | `string` | **Sí** | — | Tipo de ejecución: `"chat"` (conversacional con historial) o `"generate"` (generación única). |
+| `promptWrapper` | `string` | **Condicional** | — | **Obligatorio si `type` es `"generate"`.** Plantilla de prompt con el marcador `{{message}}`. |
+| `model` | `string` | No | `session.model` | Permite sobreescribir el modelo únicamente para esta petición. |
+
+#### Ejemplo de Petición (modo `chat`)
+
+```bash
+curl -X POST http://localhost:3000/api/send-message \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sessionId": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000",
+    "type": "chat",
+    "message": "Hola, ¿puedes resumir nuestra política de devoluciones?"
+  }'
+```
+
+#### Ejemplo de Petición (modo `generate`)
+
+```bash
+curl -X POST http://localhost:3000/api/send-message \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sessionId": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000",
+    "type": "generate",
+    "promptWrapper": "Traduce el siguiente texto al inglés:\n\n{{message}}",
+    "message": "Buenos días, ¿en qué puedo ayudarte?"
+  }'
+```
+
+#### Respuesta Exitosa (`200 OK`)
+
+```json
+{
+  "success": true,
+  "message": "Message sent successfully",
+  "history": [
+    {
+      "role": "user",
+      "content": "Hola, ¿puedes resumir nuestra política de devoluciones?"
+    },
+    {
+      "role": "assistant",
+      "content": "¡Claro! Los clientes pueden solicitar un reembolso completo dentro de los primeros 30 días..."
     }
-  }
-  ```
-
----
-
-### 2. Enviar Mensaje al Agente
-
-Envía un mensaje o *prompt* del usuario a una sesión de agente activa y devuelve la respuesta generada.
-
-- **Endpoint:** `POST /api/send-message`
-- **Controlador:** `iAgentController.sendMessage(req, res)`
-- **Ejemplo de Cuerpo de Petición (`application/json`):**
-  ```json
-  {
-    "sessionId": "sess_12345",
-    "message": "Explica cómo funcionan los Server-Sent Events en Node.js."
-  }
-  ```
+  ],
+  "answer": "¡Claro! Los clientes pueden solicitar un reembolso completo dentro de los primeros 30 días..."
+}
+```
 
 ---
 
 ### 3. Crear Modelo Personalizado
 
-Crea una configuración de modelo personalizado o definición `Modelfile` en Ollama.
+Crea un nuevo modelo derivado directamente en el servidor Ollama con un *system prompt* y parámetros propios, vinculándolo automáticamente a la sesión activa.
 
-- **Endpoint:** `POST /api/create-custom-model`
-- **Controlador:** `iAgentController.createCustomModel(req, res)`
-- **Ejemplo de Cuerpo de Petición (`application/json`):**
-  ```json
-  {
-    "model": "custom-assistant",
-    "from": "llama3",
-    "system": "Eres un revisor de código conciso.",
+> **Nota:** Este endpoint **no está soportado** cuando `GRAPHICS_POOL=true` (modo LiteLLM) y devolverá un error `500`.
+
+- **URL:** `/api/create-custom-model`
+- **Método:** `POST`
+
+#### Parámetros del Body (`JSON`)
+
+| Parámetro | Tipo | Requerido | Por Defecto | Descripción |
+| :--- | :--- | :--- | :--- | :--- |
+| `sessionId` | `string` | **Sí** | — | Identificador de la sesión activa. |
+| `modelName` | `string` | **Sí** | — | Nombre con el que se registrará el nuevo modelo en Ollama. |
+| `from` | `string` | No | `DEFAULT_MODEL` | Modelo base sobre el cual se construye el modelo personalizado. |
+| `system` | `string` | No | `""` | Instrucción de sistema (*system prompt*) integrada en el modelo. |
+| `parameters` | `object \| string` | No | `""` | Parámetros de ejecución del modelo (ej. `temperature`, `top_p`, `num_predict`). |
+
+#### Ejemplo de Petición
+
+```bash
+curl -X POST http://localhost:3000/api/create-custom-model \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sessionId": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000",
+    "modelName": "asistente-legal-v1",
+    "from": "llama3.2:latest",
+    "system": "Eres un asistente especializado en cumplimiento normativo. Responde con precisión.",
     "parameters": {
-      "temperature": 0.5
+      "temperature": 0.1
     }
-  }
-  ```
+  }'
+```
+
+#### Respuesta Exitosa (`200 OK`)
+
+```json
+{
+  "success": true,
+  "message": "Model created successfully."
+}
+```
 
 ---
 
-### 4. Reparar / Actualizar System Prompt del Modelo
+### 4. Configurar / Actualizar System Prompt
 
-Actualiza o repara el *system prompt* o la configuración de una sesión de modelo existente.
+Actualiza dinámicamente en memoria el *system prompt* y los parámetros de inferencia de una sesión activa sin necesidad de compilar un modelo nuevo en Ollama. Compatible tanto con **Ollama** como con **LiteLLM** (`GRAPHICS_POOL=true`).
 
-- **Endpoint:** `POST /api/fix-model-system`
-- **Controlador:** `iAgentController.fixModelSystem(req, res)`
-- **Ejemplo de Cuerpo de Petición (`application/json`):**
-  ```json
-  {
-    "sessionId": "sess_12345",
-    "system": "Nuevas instrucciones de sistema para la sesión activa."
-  }
-  ```
+- **URL:** `/api/fix-model-system`
+- **Método:** `POST`
 
----
+#### Parámetros del Body (`JSON`)
 
-### 5. Consultar Sesión Expirada
+| Parámetro | Tipo | Requerido | Por Defecto | Descripción |
+| :--- | :--- | :--- | :--- | :--- |
+| `sessionId` | `string` | **Sí** | — | Identificador de la sesión activa. |
+| `system` | `string` | No | `""` | *System prompt* que se inyectará en la posición `0` del historial. |
+| `parameters` | `object` | No | `{}` | Parámetros de inferencia aplicados en las siguientes peticiones al modelo. |
 
-Consulta y recupera el historial de conversación o metadatos almacenados de una sesión expirada mediante petición POST.
+#### Ejemplo de Petición
 
-- **Endpoint:** `POST /api/expired-session-consult`
-- **Controlador:** `iAgentController.expiredSessionConsult(req, res)`
-- **Ejemplo de Cuerpo de Petición (`application/json`):**
-  ```json
-  {
-    "sessionId": "sess_12345"
-  }
-  ```
+```bash
+curl -X POST http://localhost:3000/api/fix-model-system \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sessionId": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000",
+    "system": "Eres un arquitecto senior de Node.js. Incluye siempre ejemplos prácticos.",
+    "parameters": {
+      "temperature": 0.3,
+      "top_k": 40
+    }
+  }'
+```
 
----
+#### Respuesta Exitosa (`200 OK`)
 
-### 6. Notificación de Cierre de Sesión
-
-Notifica al controlador de agentes para cerrar y archivar una o varias sesiones activas.
-
-- **Endpoint:** `POST /api/closure-notify`
-- **Controlador:** `iAgentController.closureNotify(req, res)`
-- **Ejemplo de Cuerpo de Petición (`application/json`):**
-  ```json
-  {
-    "activeSessionIds": ["sess_101", "sess_102"]
-  }
-  ```
+```json
+{
+  "success": true,
+  "message": "Model fixed successfully."
+}
+```
 
 ---
 
-## Dashboard y Monitor en Tiempo Real (`DashBoardController`)
+### 5. Consultar Estado de Sesión Expirada
 
-> **Nota:** Las rutas base del dashboard dependen de cómo montes el controlador en tu aplicación Express (por ejemplo, `/dashboard`).
+Verifica si un `sessionId` continúa activo o si ha expirado por inactividad o cierre administrativo.
 
-### 1. Renderizar Vista del Dashboard
+- **URL:** `/api/expired-session-consult`
+- **Método:** `POST`
 
-Renderiza la plantilla HTML principal (`dashboardView`) inyectando un JSON sanitizado contra XSS con las estadísticas iniciales.
+#### Parámetros del Body (`JSON`)
 
-- **Controlador:** `dashboardController.start(req, res, next)`
-- **Ruta Sugerida:** `GET /dashboard`
-- **Respuesta:** `text/html` (Variables de plantilla `title` e `initialDataJson`)
+| Parámetro | Tipo | Requerido | Por Defecto | Descripción |
+| :--- | :--- | :--- | :--- | :--- |
+| `sessionId` | `string` | **Sí** | — | Identificador de la sesión a consultar. |
 
----
+#### Ejemplo de Petición
 
-### 2. Flujo de Estadísticas en Tiempo Real (SSE)
+```bash
+curl -X POST http://localhost:3000/api/expired-session-consult \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sessionId": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000"
+  }'
+```
 
-Establece una conexión persistente `text/event-stream`. Envía una instantánea inicial al conectarse y transmite actualizaciones cada vez que `iAgentController` emite `statsUpdated`.
+#### Respuestas Exitosas (`200 OK`)
 
-- **Controlador:** `dashboardController.stream(req, res)`
-- **Ruta Sugerida:** `GET /dashboard/stream`
-- **Cabeceras:**
-  - `Content-Type: text/event-stream`
-  - `Cache-Control: no-cache`
-  - `Connection: keep-alive`
-- **Formato del Stream:**
-  ```text
-  data: {"activeSessions":3,"totalRequests":42,"modelsInUse":["llama3"]}
+**Cuando la sesión ha expirado:**
 
-  ```
+```json
+{
+  "success": true,
+  "status": "expired",
+  "msg": "A lack of activity has been detected or the administrator has decided to close the session; you must start over."
+}
+```
 
----
+**Cuando la sesión sigue activa:**
 
-### 3. Obtener Historial de Sesión Expirada
-
-Obtiene el historial de mensajes archivados de una sesión expirada mediante parámetro de ruta.
-
-- **Controlador:** `dashboardController.getExpiredSessionInfo(req, res)`
-- **Ruta Sugerida:** `GET /dashboard/expired/:sessionId`
-- **Parámetros de Ruta:** `sessionId` *(string, obligatorio)*
-
----
-
-### 4. Cerrar una Sesión Individual
-
-Marca una sesión individual como inactiva en `iAgentController.activity`, normaliza `req.body.activeSessionIds = [sessionId]` y delega el cierre a `iAgentController.closureNotify`.
-
-- **Controlador:** `dashboardController.closureNotify(req, res)`
-- **Ruta Sugerida:** `POST /dashboard/close/:sessionId`
-- **Parámetros de Ruta:** `sessionId` *(string, obligatorio)*
+```json
+{
+  "success": true,
+  "msg": "",
+  "status": "active"
+}
+```
 
 ---
 
-### 5. Cerrar Múltiples Sesiones (Lote)
+### 6. Notificar Cierre de Sesiones
 
-Valida que `req.body.activeSessionIds` sea un arreglo válido y delega el cierre masivo a `iAgentController.closureNotify`.
+Cierra de forma secuencial una o varias sesiones activas utilizando una cola interna basada en promesas (*mutex*) para evitar condiciones de carrera. Actualiza MongoDB (`enabled: false`), genera el respaldo de auditoría `.txt` en `logs/`, libera la memoria RAM y marca las sesiones como expiradas.
 
-- **Controlador:** `dashboardController.closureNotifyAll(req, res)`
-- **Ruta Sugerida:** `POST /dashboard/close-all`
-- **Respuesta de Error (`400 Bad Request`):**
-  ```json
-  {
-    "error": "activeSessionIds array is required"
-  }
-  ```
+- **URL:** `/api/closure-notify`
+- **Método:** `POST`
+
+#### Parámetros del Body (`JSON`)
+
+| Parámetro | Tipo | Requerido | Por Defecto | Descripción |
+| :--- | :--- | :--- | :--- | :--- |
+| `activeSessionIds` | `string[]` | **Sí** | — | Lista de `sessionId` activos a cerrar. Los IDs desconocidos o ya cerrados se ignoran de forma segura. |
+
+#### Ejemplo de Petición
+
+```bash
+curl -X POST http://localhost:3000/api/closure-notify \
+  -H "Content-Type: application/json" \
+  -d '{
+    "activeSessionIds": [
+      "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000",
+      "m9x8k9z4-661f9511-f30c-52e5-b827-557766551111"
+    ]
+  }'
+```
+
+#### Respuesta Exitosa (`204 No Content`)
+
+Devuelve código de estado HTTP `204` sin cuerpo de respuesta.
 
 ---
 
-## Seguridad y Notas de Implementación
+### 7. Exportar Historial de Conversación
 
-- **Preservación del Contexto `this`:** En `iAgentRoutes.js`, cada ruta está envuelta en una función flecha (`(req, res) => iAgentController.metodo(req, res)`) para mantener el contexto de instancia de `iAgentController`. De igual forma, `DashBoardController` enlaza `this.start` en su constructor.
-- **Mitigación de XSS:** `DashBoardController.start()` escapa los caracteres `<` a `\u003c` dentro de `initialDataJson` antes de renderizar `dashboardView`.
-- **Limpieza de Suscripciones SSE:** `DashBoardController.stream()` desvincula el evento `statsUpdated` (`off('statsUpdated', ...)`) cuando el cliente cierra la conexión (`req.on('close')`).
-- **Reenvío Centralizado de Errores:** Los errores inesperados en `DashBoardController.start()` se envían al *middleware* de errores de Express mediante `next(error)`.
+Formatea el historial en memoria de una sesión activa en texto plano legible para que el cliente pueda descargarlo como `<sessionId>.txt`.
+
+- **URL:** `/api/export-history`
+- **Método:** `POST`
+
+#### Parámetros del Body (`JSON`)
+
+| Parámetro | Tipo | Requerido | Por Defecto | Descripción |
+| :--- | :--- | :--- | :--- | :--- |
+| `sessionId` | `string` | **Sí** | — | Identificador de la sesión activa cuyo historial se desea exportar. |
+
+#### Ejemplo de Petición
+
+```bash
+curl -X POST http://localhost:3000/api/export-history \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sessionId": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000"
+  }'
+```
+
+#### Respuesta Exitosa (`200 OK`)
+
+```json
+{
+  "success": true,
+  "fileName": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000.txt",
+  "content": "Session ID: m9x8k2p1-550e8400-e29b-41d4-a716-446655440000\nExported on: 2026-12-29T19:00:00.000Z\n==================================================\n\n[1] USER:\n¡Hola!\n\n[2] ASSISTANT:\n¡Hola! ¿En qué puedo ayudarte hoy?\n"
+}
+```
 
 ---
 
-## Ejemplo de Integración
+## Manejo de Errores
 
-```javascript
-const express = require('express');
-const iAgentRoutes = require('./routes/iAgentRoutes');
-const DashBoardController = require('./MVC/controllers/dashBoardController');
+Todos los endpoints devuelven una estructura JSON estandarizada cuando ocurre un error de validación, sesión expirada/inexistente o fallo de conexión con el motor de IA:
 
-const app = express();
-app.use(express.json());
+| Código HTTP | Meaning | Causas Habituales |
+| :--- | :--- | :--- |
+| **`400 Bad Request`** | Falta un parámetro obligatorio | Omisión de `sessionId` en `/api/export-history`. |
+| **`404 Not Found`** | Recurso sin contenido | Intentar exportar el historial de una sesión con `0` mensajes. |
+| **`500 Internal Server Error`** | Error de ejecución o validación | Parámetros obligatorios ausentes, `sessionId` expirado o no encontrado, fallo de conexión con Ollama/LiteLLM o error al cerrar sesiones. |
 
-// Montar API REST de Agentes IA bajo /api
-app.use('/api', iAgentRoutes);
+#### Estructura Estándar de Error
 
-// Montar rutas del Dashboard y SSE
-const dashboardController = new DashBoardController();
-app.get('/dashboard', dashboardController.start);
-app.get('/dashboard/stream', (req, res) => dashboardController.stream(req, res));
-app.get('/dashboard/expired/:sessionId', (req, res) => dashboardController.getExpiredSessionInfo(req, res));
-app.post('/dashboard/close/:sessionId', (req, res) => dashboardController.closureNotify(req, res));
-app.post('/dashboard/close-all', (req, res) => dashboardController.closureNotifyAll(req, res));
-
-app.listen(3000, () => {
-    console.log('API de Agentes Ollama y Monitor de Sesiones en el puerto 3000');
-});
+```json
+{
+  "success": false,
+  "error": "Error in Intelligence Agent Module Failed to send the message",
+  "details": "Session has expired"
+}
 ```
