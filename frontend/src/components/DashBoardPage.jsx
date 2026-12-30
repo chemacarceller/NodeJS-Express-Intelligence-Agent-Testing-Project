@@ -37,6 +37,9 @@ export default function DashBoardPage() {
     const [closingAll, setClosingAll] = useState(false);
     const [confirmCloseAll, setConfirmCloseAll] = useState(false);
 
+    const [expiredMeta, setExpiredMeta] = useState({ closureReason: null, dbErrorReason: null });
+
+
     /**
      * Selects a session for inspection and fetches its archived chat history
      * from the server if the session belongs to the expired tab.
@@ -46,20 +49,32 @@ export default function DashBoardPage() {
      * @returns {Promise<void>}
      */
     const handleSelectSession = async (id) => {
+
         // Reset inspector view to default chat tab and clear previous expired history
         setSelectedSessionId(id);
         setInspectorTab('chat');
         setExpiredHistory([]);
+        setExpiredMeta({ closureReason: null, dbErrorReason: null });
 
         // Fetch historical messages from disk/logs only when inspecting expired sessions
         if (activeTab === 'expired') {
+
             setLoadingExpired(true);
+
             try {
+
                 const response = await fetch(`/dashboard/expired/${id}`);
+
                 if (response.ok) {
+
                     const data = await response.json();
                     setExpiredHistory(data.history || []);
+                    setExpiredMeta({
+                        closureReason: data.closureReason || null,
+                        dbErrorReason: data.dbErrorReason || null
+                    });
                 }
+
             } catch (error) {
                 console.error('Error loading expired history:', error);
             } finally {
@@ -200,6 +215,7 @@ export default function DashBoardPage() {
     const activeChatHistory = activeTab === 'active' 
         ? (selectedSession?.history || []) 
         : expiredHistory;
+        
 
     return (
         <div className="dashboard-layout">
@@ -238,7 +254,7 @@ export default function DashBoardPage() {
             <section className="kpi-grid">
                 <div className="kpi-card">
                     <span className="kpi-title">Active Sessions</span>
-                    <span className="kpi-value text-green">{stats.sessions?.length || 0}</span>
+                    <span className="kpi-value text-green">{stats.sessions?.filter((session) => session.isActive).length || 0}</span>
                 </div>
                 <div className="kpi-card">
                     <span className="kpi-title">Total in Memory</span>
@@ -287,7 +303,7 @@ export default function DashBoardPage() {
                                         <span className="session-id">#{session.id}</span>
                                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                                             <span className={`status-pill ${session.isActive ? 'status-active' : 'status-idle'}`}>
-                                                {session.isActive ? 'Activa' : 'Inactiva'}
+                                                {session.isActive ? 'Active' : 'Inactive'}
                                             </span>
                                             <button
                                                 className="btn-close-session"
@@ -396,11 +412,14 @@ export default function DashBoardPage() {
                                     <h2>Sesión: #{selectedSession.id}</h2>
                                     <p className="inspector-subtitle">
                                         App: <strong>{selectedSession.appName || 'unknown'}</strong>
-                                        {activeTab === 'active' && (
-                                            <>
-                                            {' '}| Model: <strong>{selectedSession.model}</strong> | Mode: <strong>{selectedSession.mode}</strong>
-                                            </>
+                                        {activeTab === 'expired' && expiredMeta.closureReason && (
+                                            <> | Reason: <strong>{expiredMeta.closureReason}</strong></>
                                         )}
+                                        {activeTab === 'expired' && expiredMeta.dbErrorReason && (
+                                            <span style={{ color: '#ef4444', display: 'block', marginTop: '4px' }}>
+                                            ⚠️ DB Backup Warning: {expiredMeta.dbErrorReason}
+                                            </span>
+                                        )}                                    
                                     </p>
                                 </div>
                                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
@@ -472,10 +491,17 @@ export default function DashBoardPage() {
                                 </>
                             )}
 
-                            {/* Summaries Tab Content: Supports both Array and Cumulative String formats */}
+                            {/* Summaries Tab Content: Supports Object ({ text, count }), Array, and String formats */}
                             {inspectorTab === 'summary' && (
                                 <div className="inspector-tab-content">
-                                    {Array.isArray(selectedSession.summary) && selectedSession.summary.length > 0 ? (
+                                    {selectedSession.summary?.text && selectedSession.summary.text.trim() !== '' ? (
+                                        <div className="summary-card">
+                                            <span className="summary-badge">
+                                                Cumulative Summary ({selectedSession.summary.count || 0} msgs condensed)
+                                            </span>
+                                            <p>{selectedSession.summary.text}</p>
+                                        </div>
+                                    ) : Array.isArray(selectedSession.summary) && selectedSession.summary.length > 0 ? (
                                         <div className="summary-list">
                                             {selectedSession.summary.map((item, idx) => (
                                                 <div key={idx} className="summary-card">

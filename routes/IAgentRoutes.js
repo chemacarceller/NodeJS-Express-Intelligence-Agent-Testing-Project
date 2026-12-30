@@ -49,6 +49,8 @@ router.post('/expired-session-consult', (req, res) => iAgentController.expiredSe
  */
 router.post('/closure-notify', (req, res) => iAgentController.closureNotify(req, res));
 
+router.post('/export-history', (req, res) => iAgentController.exportHistory(req, res));
+
 /**
  * Exported Express router for AI agent API endpoints.
  * @type {import('express').Router}

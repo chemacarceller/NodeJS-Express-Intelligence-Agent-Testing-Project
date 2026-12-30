@@ -1,7 +1,7 @@
 // Imports the EventEmitter class, the core of event-driven programming in Node.js
 const EventEmitter = require('events');
 
-// Native Node.js utility for comparing primitive values ​​and objects deeply
+// Native Node.js utility for comparing primitive values and objects deeply
 const { isDeepStrictEqual } = require('node:util');
 
 // Imports the native Node.js `crypto` module, which provides built-in cryptographic 
@@ -12,141 +12,105 @@ const crypto = require('crypto');
 const fs = require('fs/promises');
 const path = require('path');
 
-// We create the service object
+// Create the service object for database interactions
 const iAgentService = require('../services/iAgentService');
 
-// Obtaining the IP and port data where Ollama is running
+// Obtain the IP and port data where Ollama is running
 const host = process.env.HOST_OLLAMA || '127.0.0.1';
 const port = process.env.PORT_OLLAMA || '11434';
 
-// OLLAMA_URL and VRAM_GB may change each time a graphics card is selected from the pull
+// OLLAMA_URL and VRAM_GB may change each time a graphics card is selected from the pool
 let OLLAMA_URL = `http://${host}:${port}`;
 let VRAM_GB = Number(process.env.OLLAMA_VRAM_GB) || 4;
 
-// Determining the default model assigned to this intelligence agent
+// Determine the default model assigned to this intelligence agent
 const default_model = process.env.DEFAULT_MODEL || 'llama3.2:latest';
 
-// TimeOut after which the session will be closed if it has not already been closed
+// Timeout (in ms) after which an inactive session will be closed
 const TIMEOUT = Number(process.env.TIMEOUT) || 999999;
 
-// Obtenemos las variables del entorno de variables para la gestion de los modos
+// Retrieve environment variables for context window mode management
 const BASIC_SIZE = Number(process.env.BASIC_SIZE) || 32;
-const NORMAL2MEDIUM = Number(process.env.NORMAL2MEDIUM) || 48
-const MEDIUM_SIZE = Number(process.env.MEDIUM_SIZE) || 24
-const MEDIUM2ADVANCED = Number(process.env.MEDIUM2ADVANCED) || 128
-const ADVANCED_SIZE = Number(process.env.ADVANCED_SIZE) || 24
+const NORMAL2MEDIUM = Number(process.env.NORMAL2MEDIUM) || 48;
+const MEDIUM_SIZE = Number(process.env.MEDIUM_SIZE) || 24;
+const MEDIUM2ADVANCED = Number(process.env.MEDIUM2ADVANCED) || 128;
+const ADVANCED_SIZE = Number(process.env.ADVANCED_SIZE) || 24;
 
-// Determine whether to manage a pool of GPU instances or send requests to a single Ollama instance
+// Determine whether to manage a pool of GPU instances (via LiteLLM) or send requests to a single Ollama instance
 const GRAPHICS_POOL = process.env.GRAPHICS_POOL?.toLowerCase().trim() === 'true';
 
-// Size of the array that internally stores expired sessions
+// Maximum number of expired session metadata records kept in memory
 const EXPIREDSESSIONARRAYLENGTH = Number(process.env.EXPIRED_SESSION_ARRAY_LENGTH) || 999;
 
 
 // Extending EventEmitter in Node.js gives this controller the ability to emit and listen for its own events using .emit() and .on()
 class IAgentController extends EventEmitter {
 
-    // Working modes...
-    // ContextLess -> Without using conversation history used, for example, for translation applications or rubrics
-    // Normal -> Using all message conversation history (default one)
-    //           Option to switch to Medium mode if the conversation grows too large
-    // Basic -> Using conversation with basic algorithm difficulty ( Only the last user/assintant messages)
-    //           Suitable for short conversations with quick interaction
-    // Medium -> Using conversation with medium algorithm difficulty 
-    //           (Only up to the most recent messages, with each one providing a summary of the preceding ones)
-    //           Eligible for long conversations where a summary is applied to the older messages
-    // Advanced -> Using conversation with advanced algorithm difficulty 
-    //           (Based on the Medium schema, but adding an extra request when generating each summary to return additional summary information 
-    //            that is then incorporated into the system prompt)
+    // Working modes:
+    // ContextLess -> Without using conversation history; used, for example, for translation applications or rubrics.
+    // Normal      -> Using all message conversation history (default mode).
+    //                Automatically switches to Medium mode if the conversation grows too large.
+    // Basic       -> Using conversation with basic sliding window (only the last user/assistant messages).
+    //                Suitable for short conversations with quick interaction.
+    // Medium      -> Using conversation with medium algorithm difficulty 
+    //                (keeps the most recent messages, prepending a rolling summary of preceding ones).
+    //                Eligible for long conversations where older messages are condensed.
+    // Advanced    -> Using conversation with advanced algorithm difficulty 
+    //                (based on the Medium schema, adding an extra request when generating each summary to extract 
+    //                 additional context incorporated into the system prompt).
     //
-    // The specified operating mode is now used only for the sendMessage method in chat mode
+    // Note: Operating modes are currently used only for the sendMessage method in 'chat' type.
 
 
     constructor() {
 
-        // Executes the parent class (EventEmitter) constructor to initialize 
-        // all of its internal event machinery before using `this`.
+        // Execute the parent class (EventEmitter) constructor to initialize 
+        // all internal event machinery before using `this`.
         super(); 
 
-        // Object of the IAgentService class through which access to the database is managed
+        // Instance of IAgentService through which MongoDB access is managed
         this.iAgentService = iAgentService;
 
-        // Object that stores an instance of the Ollama client
+        // Instance of the Ollama client
         this.ollama = null;
 
-        // Instance of an HTTP client for connecting to a LiteLLM proxy server
+        // Instance of an OpenAI-compatible HTTP client for connecting to a LiteLLM proxy server
         this.litellm = null;
         
-        // The default model is defined in .env and passed to the constructor
-        this.initialModel=default_model;
+        // Default model defined in .env
+        this.initialModel = default_model;
 
-        // Model to be used for that session, Each session has a default model assigned to it
-        // being able to change it in a specific call to the AI
-        this.model = {}
+        // Centralized Map storing all active session states:
+        // sessionId -> {
+        //   id, appName, mode, model, modelType, modelSystem,
+        //   parameters, history, resum, activity, GROQ, creationDate
+        // }
+        this.sessions = new Map();
 
-        // Model to be used for that session
-        // The model type can be 'default' or 'custom'; 'default' means there is no system prompt
-        // "Custom" means that the model comes personalized
-        this.modelType = {}
-
-        // Model to be used for that session,
-        // If it's 'custom', the system prompt would go here
-        this.modelSystem ={}
-
-        // Parameters to be used for that session,
-        // Object containing the parameters of a model
-        this.parameters={}
-
-        // Access the message history of a conversation to pass it on to the AI
-        this.history = {};
-
-        // The mode is stored for each of the conversation IDs.
-        this.mode = {};
-
-        // The list of summaries for each of the conversations is stored
-        this.resum = {};
-
-        // Tracks whether a given conversation is currently active
-        // A timer is triggered every timeOut msec that deactivates the activity status of a conversation
-        this.activity = {};
-
-        // Class property to store active timers
+        // Map storing active inactivity timers: sessionId -> Timeout
         this.timers = new Map();
 
-        // Expired Sessions array, limited to EXPIRED_SESSION_ARRAY_LENGTH
-        this.expiredSessions = []
-
-        // Indicates whether GROQ should be used for a session; must be set to true or false
-        this.GROQ = {};
-
-        // Stores the date and time when each conversation was created
-        this.creationDate = {}
-
-        // Stores the date and time when each conversation was expired
-        this.expirationDate = {}
-
-        // Stores the application name for each conversation
-        this.appName = {}
+        // Map storing lightweight metadata of expired/closed sessions (capped at EXPIREDSESSIONARRAYLENGTH):
+        // sessionId -> { id, appName, creationDate, expirationDate }
+        this.expiredSessions = new Map();
 
 
-        // Ensure that the 'this' keyword retains its context (referring to the current class)
-        // when those functions are executed as callbacks or event handlers.
+        // Bind public methods so `this` retains the class context when passed as route callbacks or event handlers
 
-        // Methods specific to the Intelligence agent accessible from endpoints from external applications
+        // Intelligence Agent methods accessible from external API endpoints
         this.sendMessage = this.sendMessage.bind(this);
         this.initAgent = this.initAgent.bind(this);
         this.createCustomModel = this.createCustomModel.bind(this);
         this.fixModelSystem = this.fixModelSystem.bind(this);
         this.expiredSessionConsult = this.expiredSessionConsult.bind(this);
         this.closureNotify = this.closureNotify.bind(this);
+        this.exportHistory = this.exportHistory.bind(this);
 
-
-        // Methods specific to the Intelligence agent, accessible from other classes within the same Intelligence Agent REST API project
+        // Intelligence Agent methods accessible from other internal classes
         this.getDashboardStats = this.getDashboardStats.bind(this);
         this.getExpiredSessionInfo = this.getExpiredSessionInfo.bind(this);
 
-
-        // Methods related to accessing the MongoDB database, accessible from other classes within the same Intelligence Agent REST API project
+        // MongoDB persistence methods accessible from other internal classes
         this.insertDataEntry = this.insertDataEntry.bind(this);
         this.insertConfigEntry = this.insertConfigEntry.bind(this);
         this.updateConfigEntry = this.updateConfigEntry.bind(this);
@@ -160,29 +124,31 @@ class IAgentController extends EventEmitter {
 
 
 
-    // PRIVATE METHODS...
+    // =========================================================================
+    // PRIVATE METHODS
+    // =========================================================================
 
 
     /**
-    * Emits the current dashboard statistics to notify subscribed listeners.
-    *
-    * @private
-    * @fires IAgentController#statsUpdated
-    * @returns {void}
-    */
+     * Emits the current dashboard statistics to notify subscribed listeners.
+     *
+     * @private
+     * @fires IAgentController#statsUpdated
+     * @returns {void}
+     */
     #notifyDashboard() {
         this.emit('statsUpdated', this.getDashboardStats());
     }
 
 
     /**
-    * Sends chat messages via LiteLLM (when GRAPHICS_POOL is enabled) or falls back to Ollama,
-    * normalizing the response to the standard `{ message: { role, content } }` format.
-    *
-    * @private
-    * @param {Object} params - Chat configuration (model, messages, options, stream).
-    * @returns {Promise<{message: {role: string, content: string}}>}
-    */
+     * Sends chat messages via LiteLLM (when GRAPHICS_POOL is enabled) or falls back to Ollama,
+     * normalizing the response to the standard `{ message: { role, content } }` format.
+     *
+     * @private
+     * @param {Object} params - Chat configuration (model, messages, options, stream).
+     * @returns {Promise<{message: {role: string, content: string}}>}
+     */
     async #runChat(params) {
 
         // Route request through the external LiteLLM proxy when graphics pool is active
@@ -215,13 +181,13 @@ class IAgentController extends EventEmitter {
 
 
     /**
-    * Generates text completion via LiteLLM (when GRAPHICS_POOL is enabled) or falls back to Ollama,
-    * normalizing the response to the standard `{ response }` format.
-    *
-    * @private
-    * @param {Object} params - Generation configuration (model, system, prompt, options, stream).
-    * @returns {Promise<{response: string}>}
-    */
+     * Generates text completion via LiteLLM (when GRAPHICS_POOL is enabled) or falls back to Ollama,
+     * normalizing the response to the standard `{ response }` format.
+     *
+     * @private
+     * @param {Object} params - Generation configuration (model, system, prompt, options, stream).
+     * @returns {Promise<{response: string}>}
+     */
     async #runGenerate(params) {
 
         // Route request through the external LiteLLM proxy when graphics pool is active
@@ -255,113 +221,197 @@ class IAgentController extends EventEmitter {
     }
 
 
-    // Code to execute when the timer expires
-    // If enough time has passed, the session will expire
-    async #executeAction(id, reason = 'The server session-timeout timer expired') {
+    /**
+     * Clears a session's active timer, removes its full state from memory,
+     * and optionally archives lightweight metadata into `this.expiredSessions`.
+     *
+     * @private
+     * @param {string} id - Session identifier.
+     * @param {boolean} [markAsExpired=true] - Whether to record the session in expiredSessions.
+     * @returns {void}
+     */
+    #cleanupMemory(id, markAsExpired = true) {
 
-        // If the session is active, we set it to false and create a new timer
-        if (this.activity[id] === true) {
-            this.activity[id] = false;
+        // Cancel and remove the timer if it exists
+        if (this.timers.has(id)) {
+            clearTimeout(this.timers.get(id));
+            this.timers.delete(id);
+        }
+
+        // Retrieve session snapshot before deleting from active Map
+        const session = this.sessions.get(id);
+        this.sessions.delete(id);
+
+        if (markAsExpired && session && !this.expiredSessions.has(id)) {
+
+            // Evict the oldest expired session record if capacity limit is reached (O(1) via Map iterator)
+            if (this.expiredSessions.size >= EXPIREDSESSIONARRAYLENGTH) {
+                const oldestId = this.expiredSessions.keys().next().value;
+                this.expiredSessions.delete(oldestId);
+            }
+
+            this.expiredSessions.set(id, {
+                id,
+                appName: session.appName || 'unknown',
+                creationDate: session.creationDate || '',
+                expirationDate: new Date()
+            });
+        }
+
+        // Synchronize the dashboard state
+        this.#notifyDashboard();
+    }
+
+
+    /**
+     * Persists a session's conversation log to a local `.txt` file as an audit/fallback backup.
+     *
+     * @private
+     * @param {string} id - Session identifier.
+     * @param {boolean} [forceRamFallback=false] - Skip MongoDB read and export directly from RAM.
+     * @param {string} [closingReason=''] - Reason why the session was closed.
+     * @param {string|null} [dbErrorReason=null] - Database error details if MongoDB failed.
+     * @returns {Promise<void>}
+     */
+    async #saveToTxt(id, forceRamFallback = false, closingReason = '', dbErrorReason = null) {
+
+        try {
+
+            const outputDir = path.join(__dirname, '../../logs');
+            await fs.mkdir(outputDir, { recursive: true });
+
+            let sessionDocs = [];
+
+            // Try fetching from MongoDB unless forced to use RAM fallback
+            if (!forceRamFallback) {
+
+                try {
+
+                    sessionDocs = (await this.selectAllDataEntry(
+                        'all',
+                        ['sessionId'],
+                        [id],
+                        { createdAt: 1 }
+                    )) || [];
+
+                } catch (dbError) {
+
+                    dbErrorReason = dbErrorReason || (dbError.cause ? dbError.cause.message : dbError.message);
+                    console.warn(`MongoDB read failed for ${id}, falling back to RAM history.`);
+                }
+            }
+
+            // Use RAM history from the session object if MongoDB returned empty or failed
+            const session = this.sessions.get(id);
+            const ramBackup = session?.history ? structuredClone(session.history) : [];
+            const records = sessionDocs.length > 0 ? sessionDocs : ramBackup;
+
+            // Do not create empty files if there are no records in DB or RAM
+            // No crear el fichero solo si NO hay registros, NO hay motivo de cierre Y NO hay error de BD
+            if (records.length === 0 && !closingReason?.trim() && !dbErrorReason) return;
+
+            // Wrap records with closure metadata and DB error details if applicable
+            const payloadToSave = {
+                sessionId: id,
+                closedAt: new Date().toISOString(),
+                closureReason : closingReason || null,
+                source: sessionDocs.length > 0 ? 'mongodb' : 'ram_fallback',
+                ...(dbErrorReason && { dbFailureReason: dbErrorReason }),
+                messages: records
+            };
+
+            const safeFileName = `${String(id).replace(/[^a-zA-Z0-9_-]/g, '_')}.txt`;
+            const filePath = path.join(outputDir, safeFileName);
+            const fileContent = JSON.stringify(payloadToSave, null, 2);
+
+            await fs.writeFile(filePath, fileContent, 'utf8');
+
+        } catch (error) {
+
+            const realDetail = error.cause ? error.cause.message : error.message;
+            console.error('Error creating <sessionId>.txt file:', realDetail);
+        }
+    }
+
+
+    /**
+     * Handles session timeout evaluation and graceful closure in MongoDB and RAM.
+     *
+     * @private
+     * @param {string} id - Session identifier.
+     * @param {string} [reason='The server session-timeout timer expired'] - Closure reason.
+     * @param {number} [attempt=1] - Current retry attempt for MongoDB persistence.
+     * @returns {Promise<void>}
+     */
+    async #executeAction(id, reason = 'The server session-timeout timer expired', attempt = 1) {
+
+        const MAX_RETRIES = 3;
+        const session = this.sessions.get(id);
+
+        // If the session no longer exists in memory, nothing to close
+        if (!session) return;
+
+        // If the session had recent activity, reset flag to false and schedule a new timeout cycle
+        if (session.activity === true) {
+            session.activity = false;
             this.timers.delete(id);
             this.#timeoutActivate(id, TIMEOUT);
             this.#notifyDashboard();
-        } else {
+            return;
+        }
 
-            // If it was false, it means we should close the session
+        // Stop the active timer immediately to prevent overlapping triggers
+        if (this.timers.has(id)) {
             clearTimeout(this.timers.get(id));
             this.timers.delete(id);
+        }
 
-            // We remove all information about that conversation from memory
-            delete this.model[id];
-            delete this.modelType[id];
-            delete this.modelSystem[id];
-            delete this.parameters[id];
-            delete this.history[id];
-            delete this.mode[id];
-            delete this.resum[id];
-            delete this.activity[id];
-            delete this.GROQ[id];
+        try {
 
-            // We store the session within the array of expired sessions
-            if (this.expiredSessions.length >= EXPIREDSESSIONARRAYLENGTH) {
+            // Update the AI_Config entry for the session to mark it as closed/unavailable
+            let action = (await this.selectOneConfigEntry('action', ['sessionId'], [id])) || [];
+            action.push('closureNotify');
 
-                const oldestId = this.expiredSessions.shift();
-                delete this.creationDate[oldestId];
-                delete this.expirationDate[oldestId];
-                if (this.appName) delete this.appName[oldestId];
-            }
+            await this.updateConfigEntry(
+                ['enabled', 'finish_date', 'action'],
+                [false, new Date(), action],
+                ['sessionId'],
+                [id]
+            );
 
-            this.expirationDate[id] = new Date();
-            this.expiredSessions.push(id);
-            this.#notifyDashboard();
+            // If MongoDB succeeded, export to .txt with closure metadata and clean up RAM
+            await this.#saveToTxt(id, false, reason, null);
+            this.#cleanupMemory(id);
 
-            // Modify the AI_Config entry for the session to indicate that it is unavailable
-            // Store the task that closed the session
-            // Store the date on which the session was closed
-            try {
+        } catch (error) {
 
-                
-                let action = (await this.selectOneConfigEntry('action', ['sessionId'], [id])) || [];
-                action.push('closureNotify');
+            const realDetail = error.cause ? error.cause.message : error.message;
+            console.error(`[Attempt ${attempt}/${MAX_RETRIES}] Error closing session ${id} in MongoDB:`, realDetail);
 
-                await this.updateConfigEntry(['enabled', 'finish_date' ,'action'],
-                                              [false, new Date(),  action], ['sessionId'], [id]);
-            } catch (error) {
+            if (attempt < MAX_RETRIES) {
 
-                const realDetail = error.cause ? error.cause.message : error.message;
-                console.error('Error modifying the AI_Config entry to close the session in MongoDB : ', realDetail);
-            }
+                // Retry after 5 seconds while keeping session data in RAM
+                setTimeout(() => {
+                    this.#executeAction(id, reason, attempt + 1);
+                }, 5000);
 
-            // We save the data associated with this conversation in a text file that can be transferred to cloud storage
-            try {
+            } else {
 
-                const outputDir = path.join(__dirname, '../../logs');
-                await fs.mkdir(outputDir, { recursive: true });
-
-                // If it returns null or undefined, we force it to be an empty array []
-                const sessionDocs = (await this.selectAllDataEntry(
-                    'all', 
-                    ['sessionId'], 
-                    [id], 
-                    { createdAt: 1 }
-                )) || [];
-
-                // Optional: If you do not want to create empty files when there are no records, stop execution here
-                if (sessionDocs.length === 0) {
-                    console.log(`No documents found for session: ${id}. Skipping file creation.`);
-                    return; 
-                }
-
-                const safeFileName = `${String(id).replace(/[^a-zA-Z0-9_-]/g, '_')}.txt`;
-                const filePath = path.join(outputDir, safeFileName);
-                const fileContent = JSON.stringify(sessionDocs, null, 2);
-
-                await fs.writeFile(filePath, fileContent, 'utf8');
-                console.log(`File created : ${safeFileName} (${sessionDocs.length} documents).`);
-
-                // Delete from MongoDB only the documents that have just been saved
-                // This is intended for cases where the database is stored in a free repository with storage limitations.
-                // It should also send the generated files to my Dropbox, mega.nz, or another similar service.
-                // For now, it remains commented out.
-                // if (sessionDocs.length > 0) {
-                //     const docIds = sessionDocs.map(doc => doc._id);
-                //     const deleteResult = await IAgentDataModel.deleteMany({ _id: { $in: docIds } });
-                //     console.log(`Deleted ${deleteResult.deletedCount} documents from AI_Data for session ${id}.`);
-                // }
-
-                const closingMessage = reason;
-                console.log("Session closed : " + closingMessage + " ( " + id + " )")
-
-            } catch (error) {
-
-                const realDetail = error.cause ? error.cause.message : error.message;
-                console.error('Error creating <sessionId>.txt file from MongoDB:', realDetail);
+                // Max retries reached: dump RAM backup + DB error reason to local .txt file and free memory
+                console.error(`Max retries reached for ${id}. Saving RAM backup to disk and cleaning memory.`);
+                await this.#saveToTxt(id, true, reason, realDetail);
+                this.#cleanupMemory(id);
             }
         }
     }
 
 
-    // Provides the variable num_ctx for fine-tuning the memory module (depends on the specified VRAM)
+    /**
+     * Determines the context window size (`num_ctx`) based on configured GPU VRAM.
+     *
+     * @private
+     * @returns {{ num_ctx: number }}
+     */
     #detectOllamaConfig() {
         if (VRAM_GB <= 4) {
             return { num_ctx: 2048 };
@@ -373,25 +423,41 @@ class IAgentController extends EventEmitter {
     }
 
 
-    // This function activates a timeout for a session
+    /**
+     * Activates an inactivity timeout timer for a given session.
+     *
+     * @private
+     * @param {string} id - Session identifier.
+     * @param {number} timeMs - Timeout duration in milliseconds.
+     * @returns {void}
+     */
     #timeoutActivate(id, timeMs) {
 
-        // If they already have it, we do nothing
+        // If a timer already exists for this session, do nothing
         if (this.timers.has(id)) return;
 
-        // We start the timer
-        this.timers.set(id, setTimeout(() => {
-            this.#executeAction(id);
-        }, timeMs));
+        // Start the session timeout timer
+        const timer = setTimeout(() => {
+            this.#executeAction(id).catch((err) => {
+                console.error(`Unexpected error during timeout execution for session ${id}:`, err);
+            });
+        }, timeMs);
 
+        // Prevent this timer from blocking Node.js from shutting down cleanly
+        timer.unref();
+
+        this.timers.set(id, timer);
         this.#notifyDashboard();
-
-        // Prevents this timer from blocking the Node.js server from shutting down cleanly
-        this.timers.get(id).unref(); 
     }
 
 
-    // Function to manually cancel the timer
+    /**
+     * Manually cancels and removes an active session timer.
+     *
+     * @private
+     * @param {string} id - Session identifier.
+     * @returns {void}
+     */
     #timeoutCancel(id) {
         if (this.timers.has(id)) {
             clearTimeout(this.timers.get(id));
@@ -402,26 +468,26 @@ class IAgentController extends EventEmitter {
 
 
     /**
-    * Builds a sliding-window context with incremental summarization for a chat session.
-    * Summarizes older active messages once `MEDIUM_SIZE` is reached, preserving the system prompt
-    * and recent messages.
-    *
-    * @private
-    * @param {string} sessionId - Unique identifier for the conversation session.
-    * @param {Function} summarizeFn - Async callback `(messages, previousSummary) => Promise<string>`.
-    * @returns {Promise<Array<{role: string, content: string}>>} Formatted message array ready for the LLM.
-    */
-    async #buildMediumContext(sessionId, summarizeFn) {
+     * Builds a sliding-window context with incremental summarization for a chat session.
+     * Summarizes older active messages once `MEDIUM_SIZE` is reached, preserving the system prompt
+     * and recent messages.
+     *
+     * @private
+     * @param {Object} session - Active session object from `this.sessions`.
+     * @param {Function} summarizeFn - Async callback `(messages, previousSummary) => Promise<string>`.
+     * @returns {Promise<Array<{role: string, content: string}>>} Formatted message array ready for the LLM.
+     */
+    async #buildMediumContext(session, summarizeFn) {
 
         // Separate the initial system prompt (if any) from the conversation messages
-        const history = this.history[sessionId] || [];
+        const history = session.history || [];
         const hasSystem = history[0]?.role === 'system';
 
         const systemMsg = hasSystem ? [history[0]] : [];
         const conversation = hasSystem ? history.slice(1) : [...history];
 
         // Slice out messages that have already been condensed into a previous summary
-        const alreadySummarizedCount = this.resum[sessionId]?.count || 0;
+        const alreadySummarizedCount = session.resum?.count || 0;
         const activeMessages = conversation.slice(alreadySummarizedCount);
 
         // Trigger incremental summarization once active messages hit the MEDIUM_SIZE threshold
@@ -433,11 +499,11 @@ class IAgentController extends EventEmitter {
             const messagesToSummarize = activeMessages.slice(0, -keepCount);
             const recentMessages = activeMessages.slice(-keepCount);
 
-            const previousSummary = this.resum[sessionId]?.text || '';
+            const previousSummary = session.resum?.text || '';
             const summaryText = await summarizeFn(messagesToSummarize, previousSummary);
 
             // Persist updated summary and increment the summarized message counter
-            this.resum[sessionId] = {
+            session.resum = {
                 text: summaryText,
                 count: alreadySummarizedCount + messagesToSummarize.length
             };
@@ -452,11 +518,11 @@ class IAgentController extends EventEmitter {
         }
 
         // Below threshold, but a prior summary exists: prepend it to the current active window
-        if (this.resum[sessionId]?.text) {
+        if (session.resum?.text) {
 
             const summaryMessage = {
                 role: 'system',
-                content: `<conversation_summary>\n${this.resum[sessionId].text}\n</conversation_summary>`
+                content: `<conversation_summary>\n${session.resum.text}\n</conversation_summary>`
             };
 
             return [...systemMsg, summaryMessage, ...activeMessages];
@@ -470,84 +536,61 @@ class IAgentController extends EventEmitter {
 
 
 
+    // =========================================================================
+    // PUBLIC API METHODS
+    // =========================================================================
 
 
+    /**
+     * Initializes a new AI Agent conversation session and stores its state in `this.sessions`.
+     */
+    async initAgent(req, res) {
 
-
-
-
-    // PUBLIC API METHODS...
-
-    // Method that initializes the AI ​​Agent for a conversation
-    async initAgent (req, res) {
+        let sessionId = null;
         
         try {
 
-            // Defines the AI's operating mode for that specific conversation.
-            // Receive the conversation identifier and mode
+            // Receive the operating mode, application name, provider flag, and optional model
             const { mode, appName, GROQ = false, model = this.initialModel } = req.body;
 
-            // the mode parameter is mandatory
-            if (!mode) throw new Error("The mode parameter is required");
+            // Validate mandatory parameters
+            if (!mode) throw new Error('The mode parameter is required');
+            if (!appName) throw new Error('The appName parameter is required');
 
-            // the appName parameter is mandatory
-            if (!appName) throw new Error("The appName parameter is required");
-
-            // Secure UUID generation using the native Node.js module
+            // Secure UUID generation using the native Node.js crypto module
             const timestamp = Date.now().toString(36); 
             const uuidSecure = crypto.randomUUID();
-            
-            const serverSessionId = crypto.randomUUID ? `${timestamp}-${uuidSecure}` 
-                : `${timestamp}`;
+            sessionId = crypto.randomUUID ? `${timestamp}-${uuidSecure}` : `${timestamp}`;
 
-            const sessionId = serverSessionId;
+            // Reject if sessionId somehow collides with an expired session
+            if (this.expiredSessions.has(sessionId)) throw new Error('Session has expired');
 
-            // If the sessionId is in the list of expired sessions, we do not allow it to continue
-            if (this.expiredSessions.includes(sessionId)) throw new Error("Session has expired");
+            // Store the complete initial session state in a single Map entry
+            this.sessions.set(sessionId, {
+                id: sessionId,
+                appName,
+                mode,
+                model,
+                modelType: 'default',
+                modelSystem: '',
+                parameters: {},
+                history: [],
+                resum: {
+                    text: '',
+                    count: 0
+                },
+                activity: true,
+                GROQ,
+                creationDate: Date.now()
+            });
 
-            // We set the creation date and the application associated with that sessionId
-            this.creationDate[sessionId] = Date.now();
-            this.appName[sessionId] = appName;
-
-            // We indicate that there is activity in that conversation
-            this.activity[sessionId] = true;
-
-            // We set a timeout for that conversation to check where the session is over
+            // Activate the session inactivity timeout
             this.#timeoutActivate(sessionId, TIMEOUT);
-
-            // The mode is added to the array of modes for the class corresponding to the conversation ID.
-            this.mode[sessionId] = mode;
-
-            // A summary object is created for that sessionId
-            // text is the generated summary text
-            // count is the number of conversation entries that the summary replaces
-            this.resum[sessionId] = {
-                text : '',
-                count : 0
-            }
-
-            // The model is added to the array of models for the class corresponding to the conversation ID.
-            this.model[sessionId] = model;
-
-            // Initial value for the model type
-            this.modelType[sessionId] = 'default';
-
-            // Initial value for the model system text
-            this.modelSystem[sessionId] = '';
-
-            // Initial value for the model parameters
-            this.parameters[sessionId] = {}
-
-            // By default, GROQ is not used
-            this.GROQ[sessionId] = GROQ;
-
             this.#notifyDashboard();
 
-            // If we are not going to use GROQ, we will rely on LiteLLM (pool) or Ollama
-            // Obtaining the objects so that we can work with them
+            // Initialize the non-Groq inference client (LiteLLM pool or local Ollama) if not already created
             if (GROQ === false) {
 
-                // Relying on LiteLLM
                 if (GRAPHICS_POOL === true) {
 
                     if (!this.litellm) {
@@ -564,14 +607,10 @@ class IAgentController extends EventEmitter {
 
                 } else {
 
-                    // Relying on Ollama
                     if (!this.ollama) {
 
-                        // Initialize and connect an Ollama client
-                        // Dynamically import the Ollama class from the official Node.js library.
+                        // Dynamically import the Ollama class from the official Node.js library
                         const { Ollama } = await import('ollama');
-
-                        // Creates a new instance of the Ollama client and stores it in a property of the current class (this.ollama)
                         this.ollama = new Ollama({ host: `${OLLAMA_URL}` });
 
                         this.#notifyDashboard();
@@ -580,84 +619,91 @@ class IAgentController extends EventEmitter {
             }
 
             // Ensure the active non-Groq inference provider has a valid client instance
-            if (!GRAPHICS_POOL && this.ollama == null && !GROQ) throw new Error('An object pointing to Ollama is required');
-            else if (GRAPHICS_POOL && this.litellm == null && !GROQ) throw new Error('An object pointing to LiteLLM is required');
-            else {
-                // Log the conversation initialization event in AI_Config
-                const configEntry = {
-                    sessionId,
-                    action: ['initAgent'],
-                    appName
-                };
-
-                try {
-
-                    await this.insertConfigEntry(configEntry);
-
-                } catch (error) {
-
-                    // Extract underlying cause if available and log without blocking the response
-                    const realDetail = error.cause ? error.cause.message : error.message;
-                    console.error('Error saving the record to AI_Config while creating the conversation in MongoDB:', realDetail);
-                }
-
-                // Return the active session ID to the client
-                return res.status(200).json({
-                    success: true,
-                    sessionId,
-                    message: 'Agent initialized successfully'
-                });
+            if (!GRAPHICS_POOL && this.ollama == null && !GROQ) {
+                throw new Error('An object pointing to Ollama is required');
+            } else if (GRAPHICS_POOL && this.litellm == null && !GROQ) {
+                throw new Error('An object pointing to LiteLLM is required');
             }
+
+            // Log the conversation initialization event in MongoDB (AI_Config)
+            const configEntry = {
+                sessionId,
+                action: ['initAgent'],
+                appName
+            };
+
+            try {
+
+                await this.insertConfigEntry(configEntry);
+
+            } catch (error) {
+
+                // Extract underlying cause if available and log without blocking the response
+                const realDetail = error.cause ? error.cause.message : error.message;
+                console.error('Error saving the record to AI_Config while creating the conversation in MongoDB:', realDetail);
+            }
+
+            // Return the active session ID to the client
+            return res.status(200).json({
+                success: true,
+                sessionId,
+                message: 'Agent initialized successfully'
+            });
 
         } catch (error) {
 
-            // If a message is generated, we send the data along with a 500 error code, including the error and details.
-            // We also set success to false. Since it is a 500 error, response.ok will be false.
+            // Completely wipe any partial session state from memory without marking it as expired
+            if (sessionId) this.#cleanupMemory(sessionId, false);
+
             const realDetail = error.cause ? error.cause.message : error.message;
 
             return res.status(500).json({
                 success: false,
-                error: 'Error in the Intelligence Agent Module Failed to initialize the agent',
+                error: 'Error in the Intelligence Agent Module: Failed to initialize the agent',
                 details: `${realDetail}`
             });
         }
     }
 
 
-    // Function that creates or updates a custom model
+    /**
+     * Creates or updates a custom Ollama model and binds it to the active session.
+     */
     async createCustomModel(req, res) {
 
         try {
 
-            // We block the dynamic creation of models if we are using the LiteLLM pool
-            if (GRAPHICS_POOL === true) throw new Error('Custom model creation is not supported when running in GRAPHICS_POOL (LiteLLM) mode.');
+            // Block dynamic model creation when using the LiteLLM pool
+            if (GRAPHICS_POOL === true) {
+                throw new Error('Custom model creation is not supported when running in GRAPHICS_POOL (LiteLLM) mode.');
+            }
 
-            const { sessionId, modelName, from='', system='', parameters='' } = req.body;
+            const { sessionId, modelName, from = '', system = '', parameters = '' } = req.body;
 
-            // sessionId and modelName are mandatory
-            // the modelName, because we want to create a custom model based on an existing one
+            // Validate mandatory parameters
             if (!sessionId) throw new Error('The sessionId is required');
             if (!modelName) throw new Error('The modelName is required');
 
-            // We check if sessionId exist then indicate the session has activity otherwise we throw an error
-            if (sessionId in this.activity) this.activity[sessionId] = true;
-            else throw new Error("Session activity record not found. Please initialize the agent first.");
+            // Check expired sessions first
+            if (this.expiredSessions.has(sessionId)) throw new Error('Session has expired');
 
-            // If the sessionId is in the list of expired sessions, we do not allow it to continue
-            if (this.expiredSessions.includes(sessionId)) throw new Error("Session has expired");
+            // Retrieve active session from Map
+            const session = this.sessions.get(sessionId);
+            if (!session) {
+                throw new Error('Session record not found. Please initialize the agent first.');
+            }
 
-            // If the model is not specified, the default model is used
-            let fromModel = from === '' ? default_model : from;
+            session.activity = true;
 
+            // Fallback to default model if base model (`from`) is not specified
+            const fromModel = from === '' ? default_model : from;
 
-            // If the session has not been set up to use GROQ
-            if (this.GROQ[sessionId] == false) {
+            // Create the custom model via Ollama when not using Groq
+            if (session.GROQ == false) {
 
-                // Ollama doesnt exits
                 if (this.ollama == null) throw new Error('An object pointing to ollama is required');
 
-                // We make the request to create the custom model
-                const response = await this.ollama.create({
+                await this.ollama.create({
                     model: modelName,
                     from: fromModel,
                     system: system,
@@ -666,55 +712,42 @@ class IAgentController extends EventEmitter {
                 });
 
             } else {
-
-
-
-
-
-
-
-
-                // This is where GROQ would come in; I’m not sure what can be done to create a new model based on a GROQ model.
-                // I don’t think anything can be done.
-
-
-
-
-
-
-
+                // TODO: Groq does not support creating custom server-side models
             }
 
-            // Updates or reassigns the model to the session
-            this.model[sessionId] = modelName;
+            // Reassign the custom model to the session
+            session.model = modelName;
             this.#notifyDashboard();
 
-            // The conversation configuration in the database is updated to incorporate the new model
+            // Update conversation configuration in MongoDB
             try {
 
                 let action = (await this.selectOneConfigEntry('action', ['sessionId'], [sessionId])) || [];
                 action.push('createCustomModel');
                 let update_dates = (await this.selectOneConfigEntry('update_dates', ['sessionId'], [sessionId])) || [];
-                update_dates.push(new Date())
+                update_dates.push(new Date());
 
-                await this.updateConfigEntry(['modelName','from' , 'system_prompt', 'parameters', 'action', 'update_dates'],
-                                              [modelName, from, system, parameters,  action, update_dates], ['sessionId'], [sessionId]);
+                await this.updateConfigEntry(
+                    ['modelName', 'from', 'system_prompt', 'parameters', 'action', 'update_dates'],
+                    [modelName, from, system, parameters, action, update_dates],
+                    ['sessionId'],
+                    [sessionId]
+                );
+
             } catch (error) {
 
                 const realDetail = error.cause ? error.cause.message : error.message;
-                console.error('Error modifying the AI_Config registry to add the new model in MongoDB : ', realDetail);
+                console.error('Error modifying the AI_Config registry to add the new model in MongoDB:', realDetail);
             }
 
-            // Respond to the HTTP client to close the request
+            // Respond to the HTTP client
             return res.status(200).json({ 
                 success: true, 
-                message: `Model created successfully.`
+                message: 'Model created successfully.'
             });
 
         } catch (error) {
         
-            // If a message is generated, we send the data along with a 500 error code, including the error and details.
-            // We also set success to false. Since it is a 500 error, response.ok will be false.
             const realDetail = error.cause ? error.cause.message : error.message;
 
             return res.status(500).json({
@@ -725,77 +758,82 @@ class IAgentController extends EventEmitter {
         }
     }
 
-    
-    // Function that sets the system propmpt and parameters of the model
-    // Interacts only with the class itself, not with Ollama
+
+    /**
+     * Sets the system prompt and inference parameters for an active session in memory.
+     * Interacts only with the controller state, not directly with Ollama.
+     */
     async fixModelSystem(req, res) {
 
         try {
 
-            const { sessionId, system='', parameters={} } = req.body;
+            const { sessionId, system = '', parameters = {} } = req.body;
 
-            // sessionId is mandatory
+            // Validate mandatory parameter
             if (!sessionId) throw new Error('The sessionId is required');
 
-            // We check if sessionId exist then indicate the session has activity otherwise we throw an error
-            if (sessionId in this.activity) this.activity[sessionId] = true;
-            else throw new Error("Session activity record not found. Please initialize the agent first.");
+            // Check expired sessions first
+            if (this.expiredSessions.has(sessionId)) throw new Error('Session has expired');
 
-            // If the sessionId is in the list of expired sessions, we do not allow it to continue
-            if (this.expiredSessions.includes(sessionId)) throw new Error("Session has expired");
+            // Retrieve active session from Map
+            const session = this.sessions.get(sessionId);
+            if (!session) {
+                throw new Error('Session record not found. Please initialize the agent first.');
+            }
+
+            session.activity = true;
 
             // Set the model type to custom
-            this.modelType[sessionId]='custom';
+            session.modelType = 'custom';
             this.#notifyDashboard();
 
-            
-            // We only record the change if there has been a modification to the system_prompt or the parameters.
+            // Track whether system_prompt or parameters actually changed
             let fixModelChanged = false;
 
-            // Adding the model system prompt
-            if (this.modelSystem[sessionId] !== system) {
-                this.modelSystem[sessionId] = system;
+            if (session.modelSystem !== system) {
+                session.modelSystem = system;
                 fixModelChanged = true;
                 this.#notifyDashboard();
             } 
 
-            // Set the model parameters
-            if (JSON.stringify(this.parameters[sessionId]) !== JSON.stringify(parameters)) {
-                this.parameters[sessionId] = parameters;
+            if (JSON.stringify(session.parameters) !== JSON.stringify(parameters)) {
+                session.parameters = parameters;
                 fixModelChanged = true;
                 this.#notifyDashboard();
             }
 
-            // The conversation configuration in the database is updated to incorporate the new model changes
+            // Persist configuration changes to MongoDB if modifications occurred
             try {
 
-                // We only record the change if there has been a modification to the system_prompt or the parameters.
                 if (fixModelChanged === true) {
 
                     let action = (await this.selectOneConfigEntry('action', ['sessionId'], [sessionId])) || [];
                     action.push('fixModelSystem');
                     let update_dates = (await this.selectOneConfigEntry('update_dates', ['sessionId'], [sessionId])) || [];
-                    update_dates.push(new Date())
+                    update_dates.push(new Date());
 
-                    await this.updateConfigEntry(['modelName', 'system_prompt', 'parameters', 'action', 'update_dates'],
-                                                  ['custom', system, parameters,  action, update_dates], ['sessionId'], [sessionId]);
+                    await this.updateConfigEntry(
+                        ['modelName', 'system_prompt', 'parameters', 'action', 'update_dates'],
+                        ['custom', system, parameters, action, update_dates],
+                        ['sessionId'],
+                        [sessionId]
+                    );
                 }
+
             } catch (error) {
 
                 const realDetail = error.cause ? error.cause.message : error.message;
-                console.error('Error modifying the AI_Config registry to add the new model changes in MongoDB : ', realDetail);
+                console.error('Error modifying the AI_Config registry to add the new model changes in MongoDB:', realDetail);
             }
 
-            // Respond to the HTTP client to close the request
+            // Respond to the HTTP client
             return res.status(200).json({ 
                 success: true, 
-                message: `Model fixed successfully.`
+                message: 'Model fixed successfully.'
             });
 
         } catch (error) {
                 
-            // If a message is generated, we send the data along with a 500 error code, including the error and details.
-            // We also set success to false. Since it is a 500 error, response.ok will be false.
             const realDetail = error.cause ? error.cause.message : error.message;
 
             return res.status(500).json({
@@ -803,104 +841,116 @@ class IAgentController extends EventEmitter {
                 error: 'Error in Intelligence Agent Module Failed to fix the model',
                 details: `${realDetail}`
             });
-
         }
     }    
 
 
-    // Method that sends a message to the AI
+    /**
+     * Sends a user message to the AI provider (Ollama, LiteLLM, or Groq),
+     * manages context windows according to the session mode, and persists history.
+     */
     async sendMessage(req, res) {
+
+        // Track session state to safely resume the inactivity timer in the finally block
+        let sessionId = null;
+        let isSessionValid = false;
 
         try {
 
-            // We retrieve the conversation to which the message belongs
-            const { sessionId, message, type, promptWrapper, model = '' } = req.body;
+            const { sessionId: reqSessionId, message, type, promptWrapper, model = '' } = req.body;
+            sessionId = reqSessionId;
 
-            // sessionId, message, type (chat or generate) are mandatory
-            // promptWrapper is mandatory if the type is generate
+            // Validate mandatory request fields
             if (!sessionId) throw new Error('The sessionId is required');
             if (!message || message.trim() === '') throw new Error('The message cannot be empty');
             if (!type) throw new Error('The type is required');
             if ((type === 'generate') && (!promptWrapper)) throw new Error('The promptWrapper is required');
 
-            // We check if sessionId exist then indicate the session has activity otherwise we throw an error
-            if (sessionId in this.activity) this.activity[sessionId] = true;
-            else throw new Error('Session activity record not found. Please initialize the agent first.');
+            // Reject if session is already expired
+            if (this.expiredSessions.has(sessionId)) throw new Error('Session has expired');
 
-            // If the sessionId is in the list of expired sessions, we do not allow it to continue
-            if (this.expiredSessions.includes(sessionId)) throw new Error('Session has expired');
-
-            // Ensure history array is always initialized before any array operations (unshift/push)
-            if (!this.history[sessionId]) { 
-                this.history[sessionId] = [];
-                this.#notifyDashboard();
+            // Retrieve active session from Map
+            const session = this.sessions.get(sessionId);
+            if (!session) {
+                throw new Error('Session record not found. Please initialize the agent first.');
             }
 
-            // Obtain Ollama config early so it is available across all context modes (including 'Medium')
+            // Mark session as active and pause the timeout timer while the AI is processing
+            session.activity = true;
+            isSessionValid = true;
+
+            if (this.timers.has(sessionId)) {
+                clearTimeout(this.timers.get(sessionId));
+                this.timers.delete(sessionId);
+            }
+
+            // Obtain Ollama config early so it is available across all context modes
             const config = this.#detectOllamaConfig();
 
-            // Storing the model to be used for sending this message, by default the model assigned to the conversation
-            let theModel = this.model[sessionId];
+            // Use the session's assigned model unless overridden for this specific request
+            const theModel = model.trim() !== '' ? model : session.model;
 
-            // If the function has been called with a model specified, that model will be used but only for sending this message
-            if (model.trim() !== '') theModel = model;
-
-            // If the operating mode is 'custom', the system prompt is injected.
+            // Inject or update the system prompt as the first history item when using a custom model in chat mode
             const systemPrompt = {
                 role: 'system',
-                content: this.modelSystem[sessionId]
+                content: session.modelSystem
             };
 
-            // We add the systemPrompt as the first message if the model type is custom and we are chatting
-            if (type === 'chat' && this.modelType[sessionId] === 'custom' && !isDeepStrictEqual(this.history[sessionId][0], systemPrompt)) {
+            if (type === 'chat' && session.modelType === 'custom' && !isDeepStrictEqual(session.history[0], systemPrompt)) {
 
-                // If a system already existed at position 0, we overwrite it; otherwise, we insert it at the beginning
-                if (this.history[sessionId][0]?.role === 'system') this.history[sessionId][0] = systemPrompt;
-                else this.history[sessionId].unshift(systemPrompt);
+                if (session.history[0]?.role === 'system') {
+                    session.history[0] = systemPrompt;
+                } else {
+                    session.history.unshift(systemPrompt);
+                }
                 this.#notifyDashboard();
 
                 const dataEntry = {
                     sessionId,
                     action: type,
-                    message: systemPrompt,
+                    message: session.modelSystem,
                     role: 'system'
                 };
 
                 try {
+
                     await this.insertDataEntry(dataEntry);
+            
                 } catch (error) {
+
                     const realDetail = error.cause ? error.cause.message : error.message;
-                    console.error('Error modifying the AI_Data registry to add the system_prompt as first entry in MongoDB : ', realDetail);
+                    console.error('Error modifying the AI_Data registry to add the system_prompt as first entry in MongoDB:', realDetail);
                 }
             }
 
-            // Append user message to in-memory history
-            this.history[sessionId].push({ role: 'user', content: message });
+            // Append user message to in-memory session history
+            session.history.push({ role: 'user', content: message });
             this.#notifyDashboard();
 
             let message2Ollama = [];
 
-            // Builds the prompt context depending on the working mode
-            switch (this.mode[sessionId]) {
+            // Build the prompt context depending on the session's working mode
+            switch (session.mode) {
 
                 case 'ContextLess':
-                    message2Ollama = this.history[sessionId].slice(-1);
+                    message2Ollama = session.history.slice(-1);
                     break;
 
                 case 'Basic': {
-                    // Check if the first message in history is a system prompt
-                    const hasSystem = this.history[sessionId][0]?.role === 'system';
 
-                    // If system exists, keep it first and append up to the last BASIC_SIZE messages (or all if fewer)
+                    const hasSystem = session.history[0]?.role === 'system';
+
+                    // Preserve system prompt if present and keep only the last BASIC_SIZE messages
                     message2Ollama = hasSystem
-                        ? [this.history[sessionId][0], ...this.history[sessionId].slice(1).slice(-BASIC_SIZE)]
-                        : this.history[sessionId].slice(-BASIC_SIZE);
+                        ? [session.history[0], ...session.history.slice(1).slice(-BASIC_SIZE)]
+                        : session.history.slice(-BASIC_SIZE);
                     break;
                 }
 
                 case 'Medium':
+
                     message2Ollama = await this.#buildMediumContext(
-                        sessionId,
+                        session,
                         async (messagesToSummarize, previousSummary) => {
 
                             const formatted = messagesToSummarize
@@ -908,12 +958,12 @@ class IAgentController extends EventEmitter {
                                 .join('\n');
 
                             const summaryPrompt = previousSummary
-                                ? `Resumen previo:\n${previousSummary}\n\nActualiza el resumen incorporando estos nuevos mensajes de forma breve y objetiva:\n${formatted}`
-                                : `Resume de forma breve y objetiva los siguientes mensajes manteniendo los datos importantes:\n${formatted}`;
+                                ? `Previous summary:\n${previousSummary}\n\nUpdate the summary by incorporating these new messages concisely and objectively:\n${formatted}`
+                                : `Summarize the following messages concisely and objectively while preserving key facts:\n${formatted}`;
 
                             const res = await this.#runGenerate({
                                 model: theModel,
-                                system: 'Eres un asistente especializado en resumir conversaciones de forma precisa y concisa.',
+                                system: 'You are an assistant specialized in summarizing conversations accurately and concisely.',
                                 prompt: summaryPrompt,
                                 stream: false,
                                 options: {
@@ -928,28 +978,18 @@ class IAgentController extends EventEmitter {
                     break;
 
                 case 'Advanced':
-
-
-
-
-
-
-
-                    // Here, message2Ollama should be obtained from the process that will be designed
+                    // TODO: Obtain message2Ollama from the Advanced summarization + system prompt pipeline
                     break;
-
-
-
-
-
-
 
                 default:
                 case 'Normal':
-                    message2Ollama = [...this.history[sessionId]];
 
-                    // If we exceed the maximum length for Normal mode, we switch to Medium mode
-                    if (this.history[sessionId].length >= NORMAL2MEDIUM) this.mode[sessionId] = 'Medium';
+                    message2Ollama = [...session.history];
+
+                    // Automatically upgrade to Medium mode when conversation length exceeds NORMAL2MEDIUM
+                    if (session.history.length >= NORMAL2MEDIUM) {
+                        session.mode = 'Medium';
+                    }
                     break;
             }
 
@@ -969,27 +1009,25 @@ class IAgentController extends EventEmitter {
             } catch (error) {
 
                 const realDetail = error.cause ? error.cause.message : error.message;
-                console.error(`Error modifying the AI_Data registry to add the user entry in MongoDB (mode: ${this.mode[sessionId]}) : `, realDetail);
+                console.error(`Error modifying the AI_Data registry to add the user entry in MongoDB (mode: ${session.mode}):`, realDetail);
             }
 
-            // Saving the response from the request to Ollama, whether via the chat method or the generate method
             let responseOllama = null;
             let textResponse = '';
 
-           // Validate active local/proxy client when this session is not using Groq
-           // Handle inference via Ollama or LiteLLM when Groq is disabled for this session
-            if (!this.GROQ[sessionId]) {
+            // Handle inference via Ollama or LiteLLM when Groq is disabled for this session
+            if (!session.GROQ) {
 
                 // Ensure the active client instance is properly initialized
                 if (!GRAPHICS_POOL && !this.ollama) throw new Error('Ollama client is not initialized.');
                 if (GRAPHICS_POOL && !this.litellm) throw new Error('LiteLLM client is not initialized.');
 
-                // Route execution based on the requested completion mode ('chat' vs. 'generate')
+                // Route execution based on the requested completion type ('chat' vs. 'generate')
                 if (type === 'chat') {
 
                     responseOllama = await this.#runChat({
                         model: theModel,
-                        ...this.parameters[sessionId],
+                        ...session.parameters,
                         messages: message2Ollama,
                         stream: false,
                         options: {
@@ -1003,49 +1041,39 @@ class IAgentController extends EventEmitter {
 
                     // Wrap the user message if a prompt template is provided
                     const finalPrompt = promptWrapper?.trim()
-                    ? promptWrapper.replace('{{message}}', message)
-                    : message;
+                        ? promptWrapper.replace('{{message}}', message)
+                        : message;
 
                     responseOllama = await this.#runGenerate({
                         model: theModel,
-                        ...this.parameters[sessionId],
-                        system: this.modelSystem[sessionId],
+                        ...session.parameters,
+                        system: session.modelSystem,
                         prompt: finalPrompt,
                         stream: false,
                         options: {
                             num_ctx: config.num_ctx
-                    }
-                });
+                        }
+                    });
 
-                textResponse = responseOllama.response.trim();
+                    textResponse = responseOllama.response.trim();
 
+                } else {
+                    throw new Error(`Invalid request type: "${type}". Expected "chat" or "generate".`);
+                }
             } else {
-                throw new Error(`Invalid request type: "${type}". Expected "chat" or "generate".`);
+                // TODO: Implement Groq inference request for the selected model
             }
-        } else {
 
+            // Guard against external manual closure while inference was running
+            if (!this.sessions.has(sessionId)) {
+                throw new Error('Session was closed while generating the response.');
+            }
 
-
-
-
-
-
-            // TODO: Implement Groq inference request for the selected model
-
-
-
-
-
-
-
-        }
-
-
-            // this.history maintains the entire history, regardless of the mode used to send messages to the AI
-            this.history[sessionId].push({ role: 'assistant', content: textResponse });
+            // Append assistant response to full in-memory history
+            session.history.push({ role: 'assistant', content: textResponse });
             this.#notifyDashboard();
 
-            // Store assistant response in DB
+            // Persist assistant response to MongoDB
             const dataEntryAssistant = {
                 sessionId,
                 action: type,
@@ -1060,14 +1088,14 @@ class IAgentController extends EventEmitter {
             } catch (error) {
 
                 const realDetail = error.cause ? error.cause.message : error.message;
-                console.error('Error modifying the AI_Data registry to add the AI entry in MongoDB : ', realDetail);
+                console.error('Error modifying the AI_Data registry to add the AI entry in MongoDB:', realDetail);
             }
 
-            // Respond to the HTTP client to close the request
+            // Respond to the HTTP client
             return res.status(200).json({
                 success: true,
                 message: 'Message sent successfully',
-                history: this.history[sessionId],
+                history: session.history,
                 answer: textResponse
             });
 
@@ -1080,41 +1108,47 @@ class IAgentController extends EventEmitter {
                 error: 'Error in Intelligence Agent Module Failed to send the message',
                 details: `${realDetail}`
             });
+
+        } finally {
+
+            // Resume the inactivity timer once message processing finishes (if session is still active)
+            if (isSessionValid && sessionId && this.sessions.has(sessionId)) {
+                this.#timeoutActivate(sessionId, TIMEOUT);
+            }
         }
     }
 
 
-    // Function that consults the expired session
+    /**
+     * Checks whether a given sessionId has expired or is still active.
+     */
     async expiredSessionConsult(req, res) {
 
         try {
 
             const { sessionId } = req.body;
 
-            // sessionId is mandatory
-            if (!sessionId) throw new Error('The sessionId is required')
+            // Validate mandatory parameter
+            if (!sessionId) throw new Error('The sessionId is required');
 
-            // If the sessionId is in the list of expired sessions, we return the message to show, it is not an error message 
-            // it is a info message with status 'expired'
-            if (this.expiredSessions.includes(sessionId)) {
+            // Return expired status info if found in expiredSessions
+            if (this.expiredSessions.has(sessionId)) {
                 return res.status(200).json({ 
                     success: true,
                     status: 'expired', 
-                    msg: "A lack of activity has been detected or the administrator has decided to close the session; you must start over." 
+                    msg: 'A lack of activity has been detected or the administrator has decided to close the session; you must start over.' 
                 });
             }
 
-            // If it is not expired we return the status active
+            // Otherwise return active status
             return res.status(200).json({ 
                 success: true,
-                msg : '',
+                msg: '',
                 status: 'active' 
             });
 
         } catch (error) {
 
-            // If a message is generated, we send the data along with a 500 error code, including the error and details.
-            // We also set success to false. Since it is a 500 error, response.ok will be false.
             const realDetail = error.cause ? error.cause.message : error.message;
 
             return res.status(500).json({
@@ -1126,56 +1160,58 @@ class IAgentController extends EventEmitter {
     }
 
 
-    // This method implements a sequential execution queue (Mutex) to process session closures 
-    // in an orderly manner and without race conditions.
-
-    // Private property that acts as a pointer to the last job in the queue.
+    // Sequential execution queue (Mutex) to process session closures without race conditions
     #queue = Promise.resolve();
 
+    /**
+     * Closes one or more active sessions sequentially upon client/user notification.
+     */
     async closureNotify(req, res) {
 
-        console.log('🚨 closureNotify recibido con IDs:', req.body.activeSessionIds);
-
-        // If requests arrive simultaneously, they are not executed in parallel; each one waits for the previous one to finish.
+        // Enqueue the closure task so concurrent requests execute sequentially
         const task = this.#queue.then(async () => {
 
             const { activeSessionIds } = req.body;
-
-            if (!Array.isArray(activeSessionIds)) {
-                throw new Error('The Array activeSessionIds is required');
-            }
+            if (!Array.isArray(activeSessionIds)) throw new Error('The Array activeSessionIds is required');
 
             const failedSessions = [];
             for (const sessionId of activeSessionIds) {
+
                 try {
-                    this.activity[sessionId] = false;
-                    this.#notifyDashboard();
+
+                    const session = this.sessions.get(sessionId);
+
+                    if (!session) {
+                        console.warn(`[closureNotify] Ignoring untracked/unknown session: ${sessionId}`);
+                        continue;
+                    }
+
+                    session.activity = false;
                     await this.#executeAction(sessionId, 'Closed by the user');
+
                 } catch (err) {
+
+                    this.#cleanupMemory(sessionId);
+
                     const detail = err.cause ? err.cause.message : err.message;
                     failedSessions.push(`${sessionId} (${detail})`);
                 }
             }
 
-            // If any failure occurred, we throw the error now that attempts have been made to close everything
+            // Throw aggregated error after attempting all closures
             if (failedSessions.length > 0) {
                 throw new Error(`Failed to close sessions: ${failedSessions.join(', ')}`);
             }
         });
 
-        // Update the queue to point to this new task, but include an empty .catch(() => {}). 
-        // This is vital: if this request fails, the global queue will not end up in a "rejected" state, 
-        // allowing subsequent requests in the queue to continue executing normally.
+        // Prevent a failed task from rejecting the shared queue chain
         this.#queue = task.catch(() => {});
 
         try {
-            
-            // Wait for its specific task in the queue to finish.
             await task;
             return res.sendStatus(204);
 
         } catch (error) {
-
             const realDetail = error.cause ? error.cause.message : error.message;
 
             return res.status(500).json({
@@ -1188,95 +1224,168 @@ class IAgentController extends EventEmitter {
 
 
     /**
-    * Collects and formats current statistics for all active and expired sessions
-    * to feed the dashboard view.
-    *
-    * @returns {Object} Dashboard summary containing general counts, active sessions, and expired sessions.
-    */
+     * Collects and formats current statistics for all active and expired sessions
+     * to feed the dashboard view.
+     *
+     * @returns {Object} Dashboard summary containing general counts, active sessions, and expired sessions.
+     */
     getDashboardStats() {
 
-        // Get all active session IDs and reverse the order so the newest ones appear first
-        const sessionIds = Object.keys(this.model).reverse(); 
+        // Convert active sessions Map values to an array, filtering out any expired IDs, newest first
+        const activeSessions = Array.from(this.sessions.values())
+            .filter(session => !this.expiredSessions.has(session.id))
+            .reverse();
 
-        // Transform each session ID into a unified session object with all its metadata
-        const sessions = sessionIds.map(id => {
+        // Format each active session into a unified dashboard object
+        const sessions = activeSessions.map(session => {
 
-            // Safely retrieve the message array for this session, defaulting to empty if none exists
-            const rawHistory = this.history[id] || [];
+            const rawHistory = session.history || [];
 
-            // FIRST RETURN (Inner): Returns a single formatted session object for the `sessions` array
             return {
-                id,
-                isActive: Boolean(this.activity[id]),               // Convert truthy/falsy activity state to a strict boolean
-                model: this.model[id] || this.initialModel,         // Use session-specific model or fallback to the default one
-                modelType: this.modelType[id] || 'default',         // Model category (e.g., 'chat', 'vision') or 'default'
-                systemPrompt: this.modelSystem[id] || null,         // Custom system instructions, if configured
-                mode: this.mode[id] || 'standard',                  // Execution mode or 'standard'
-                history: rawHistory,                                // Full conversation array
-                messageCount: rawHistory.length,                    // Total number of messages in this session
-                creationDate: this.creationDate?.[id] || '',        // Creation timestamp (optional chaining avoids errors if undefined)
-                expirationDate: this.expirationDate?.[id] || '',    // Expiration timestamp
-                appName: this.appName?.[id] || 'unknown',           // Name of the client app using this session
-                summary: this.resum?.[id] || null,                  // Conversation summary, if generated
-                parameters: this.parameters?.[id] || {}             // Custom model parameters (e.g., temperature, max tokens)
+                id: session.id,
+                isActive: Boolean(session.activity),
+                model: session.model || this.initialModel,
+                modelType: session.modelType || 'default',
+                systemPrompt: session.modelSystem || null,
+                mode: session.mode || 'standard',
+                history: rawHistory,
+                messageCount: rawHistory.length,
+                creationDate: session.creationDate || '',
+                expirationDate: '',
+                appName: session.appName || 'unknown',
+                summary: session.resum || null,
+                parameters: session.parameters || {}
             };
         });
 
-        // SECOND RETURN (Outer): Returns the final payload for the entire getDashboardStats() method
+        // Format expired sessions metadata, newest first
+        const expiredSessions = Array.from(this.expiredSessions.values())
+            .reverse()
+            .map(exp => ({
+                id: exp.id,
+                appName: exp.appName || 'unknown',
+                creationDate: exp.creationDate || '',
+                expirationDate: exp.expirationDate || ''
+            }));
+
         return {
             defaultModel: this.initialModel,
             totalActive: sessions.length,
             totalSessionsInMemory: sessions.length,
             sessions,
-            expiredSessions: [...this.expiredSessions].reverse().map(id => ({
-                id,
-                appName: this.appName?.[id] || 'unknown',
-                creationDate: this.creationDate?.[id] || '',
-                expirationDate: this.expirationDate?.[id] || ''
-            }))
+            expiredSessions
         };
     }
 
 
     /**
-    * Retrieves and formats the message history of an expired session from a log file.
-    *
-    * Sanitizes the session identifier to prevent Path Traversal attacks, reads the 
-    * corresponding `.txt` file from the logs directory, and parses its JSON content.
-    * Returns an empty history if the file does not exist (`ENOENT`) or if an error occurs.
-    *
-    * @async
-    * @param {string|number} sessionId - The unique identifier of the expired session.
-    * @returns {Promise<{ history: Array<{ role: string, content: string }> }>} An object containing the formatted message history array.
-    */
+     * Retrieves and formats the message history of an expired session from its log file.
+     *
+     * Sanitizes the session identifier to prevent path traversal attacks, reads the 
+     * corresponding `.txt` file from the logs directory, and parses its JSON content.
+     * Returns an empty history if the file does not exist (`ENOENT`) or if an error occurs.
+     *
+     * @async
+     * @param {string|number} sessionId - The unique identifier of the expired session.
+     * @returns {Promise<{ history: Array<{ role: string, content: string }>, closureReason: string|null, dbErrorReason: string|null }>}
+     */
     async getExpiredSessionInfo(sessionId) {
 
         try {
 
             // Resolve the target log file path safely to prevent path traversal
             const sessionsDir = path.join(__dirname, '../../logs');
-            const safeId = path.basename(String(sessionId));
-            const filePath = path.join(sessionsDir, `${safeId}.txt`);
+            const safeFileName = `${String(sessionId).replace(/[^a-zA-Z0-9_-]/g, '_')}.txt`;
+            const filePath = path.join(sessionsDir, safeFileName);
 
             // Read and parse the JSON content from the session log file
             const rawContent = await fs.readFile(filePath, 'utf-8');
-            const messagesArray = JSON.parse(rawContent);
+            const parsedData = JSON.parse(rawContent);
 
-            // Normalize the message structure if the parsed data is a valid array
-            const history = Array.isArray(messagesArray)
-                ? messagesArray.map(item => ({
-                    role: item.role,
-                    content: item.message
-                }))
-                : [];
+            // Support current format ({ messages: [...] }), alternative ({ records: [...] }), and legacy array ([...])
+            const messagesArray = Array.isArray(parsedData)
+                ? parsedData
+                : (Array.isArray(parsedData?.messages)
+                    ? parsedData.messages
+                    : (Array.isArray(parsedData?.records) ? parsedData.records : []));
 
-            return { history };
+            // Normalize message structure (handles 'message' from MongoDB and 'content' from RAM history)
+            const history = messagesArray.map(item => ({
+                role: item.role,
+                content: item.message ?? item.content ?? ''
+            }));
+
+            return {
+                history,
+                closureReason: parsedData?.closureReason ?? null,
+                dbErrorReason: parsedData?.dbFailureReason ?? parsedData?.dbErrorReason ?? null
+            };
 
         } catch (error) {
 
             // Ignore "file not found" errors (ENOENT) and log unexpected failures
             if (error.code !== 'ENOENT') console.error('Error reading expired session:', error);
-            return { history: [] };
+            return { history: [], closureReason: null, dbErrorReason: null };
+        }
+    }
+
+
+    /**
+     * Exports the current conversation history for a given session ID so the client
+     * can download it as a `<sessionId>.txt` file.
+     */
+    async exportHistory(req, res) {
+
+        try {
+
+            const { sessionId } = req.body;
+
+            if (!sessionId) {
+
+                return res.status(400).json({
+                    success: false,
+                    error: 'Missing parameter',
+                    details: 'sessionId is required to export the conversation.'
+                });
+            }
+
+            // Retrieve history from active session Map
+            const session = this.sessions.get(sessionId);
+            const history = session?.history || [];
+
+            if (history.length === 0) {
+
+                return res.status(404).json({
+                    success: false,
+                    error: 'Empty conversation',
+                    details: 'There are no messages in this session yet.'
+                });
+            }
+
+            // Format messages into clean, human-readable text
+            const formattedLines = history.map((entry, index) => {
+
+                const role = (entry.role || 'unknown').toUpperCase();
+                const content = entry.content || entry.message || '';
+                return `[${index + 1}] ${role}:\n${content}\n`;
+            });
+
+            const header = `Session ID: ${sessionId}\nExported on: ${new Date().toISOString()}\n${'='.repeat(50)}\n\n`;
+            const textContent = header + formattedLines.join('\n');
+
+            return res.json({
+                success: true,
+                fileName: `${sessionId}.txt`,
+                content: textContent
+            });
+
+        } catch (error) {
+            const realDetail = error.cause ? error.cause.message : error.message;
+            return res.status(500).json({
+                success: false,
+                error: 'Error in Intelligence Agent Module exporting conversation',
+                details: realDetail
+            });
         }
     }
 
@@ -1284,29 +1393,8 @@ class IAgentController extends EventEmitter {
 
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
     // =========================================================================
-    // Database Interaction Methods
+    // DATABASE INTERACTION METHODS
     // =========================================================================
 
     /**

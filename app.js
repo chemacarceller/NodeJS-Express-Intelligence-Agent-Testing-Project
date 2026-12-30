@@ -34,16 +34,15 @@ app.set("layout extractStyles", true);
 
 app.set('view cache', false);
 
+// It is an Express middleware that allows your server to understand and process data received in JSON format.
+app.use(express.json());
+
 // Specifies the origins from which access to this REST API is permitted
 app.use(cors({
     origin: '*', 
     methods: ['GET', 'POST', 'PUT', 'DELETE'],
     allowedHeaders: ['Content-Type', 'Authorization']
 }));
-
-
-// It is an Express middleware that allows your server to understand and process data received in JSON format.
-app.use(express.json());
 
 // It is an Express middleware that allows your server to understand and process data sent from native HTML forms.
 app.use(express.urlencoded({ extended: true }));
@@ -66,9 +65,7 @@ app.use('/api', ApiRoutes);
 // To have /react point directly to frontend/public:
 app.use('/react', express.static(path.join(__dirname, 'frontend', 'public')));
 
-
 // It serves to efficiently silence the automatic requests that web browsers make when looking for your website's icon (the favicon).
 app.get('/favicon.ico', (req, res) => res.status(204).end());
-
 
 module.exports = app;

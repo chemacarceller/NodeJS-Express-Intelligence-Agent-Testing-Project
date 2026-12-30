@@ -17,6 +17,13 @@ class DashBoardController {
 
         // Bind `start` to preserve `this` context when passed as an Express route callback
         this.start = this.start.bind(this);
+
+        // Bind all route handler methods to preserve `this` context in Express callbacks
+        this.start = this.start.bind(this);
+        this.stream = this.stream.bind(this);
+        this.getExpiredSessionInfo = this.getExpiredSessionInfo.bind(this);
+        this.closureNotify = this.closureNotify.bind(this);
+        this.closureNotifyAll = this.closureNotifyAll.bind(this);
     }
 
     /**
@@ -104,6 +111,7 @@ class DashBoardController {
         return res.json(info);
     }
 
+
     /**
      * Marks a single session as inactive and delegates its closure notification to the agent controller.
      *
@@ -116,8 +124,9 @@ class DashBoardController {
         // Extract the session ID to close from the route parameters
         const { sessionId } = req.params;
     
-        // Mark the session as inactive if the activity tracker map exists
-        if (iAgentController.activity) iAgentController.activity[sessionId] = false;
+        // Mark the session as inactive inside the centralized sessions Map if it exists
+        const session = iAgentController.sessions?.get(sessionId);
+        if (session) session.activity = false;
 
         // Normalize the request body so it matches the batch closure payload format
         req.body = {

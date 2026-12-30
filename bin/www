@@ -1,23 +1,25 @@
 #!/usr/bin/env node
 // Tells the operating system (Linux or macOS) to execute the file using Node.js as the interpreter
 
-// Load environment variables.
-require('dotenv').config();
+// Loads environment variables from a secret file named .env into the Node.js process.env object
+const path = require('path');
+require('dotenv').config({ path: path.resolve(__dirname, '../.env') });
 
 
 // Module dependencies
-var app = require('../app');
-var http = require('http');
-var connectDB = require('../config/database');
+let app = require('../app');
+let http = require('http');
+let connectDB = require('../config/database');
+let debug = require('debug')('Intelligence_Agent:server');
 
 
 // Get port from environment and store in Express.
-var port = normalizePort(process.env.PORT || '4500');
+let port = normalizePort(process.env.PORT || '4500');
 app.set('port', port);
 
 
 // Create HTTP server.
-var server = http.createServer(app);
+let server = http.createServer(app);
 
 
 // Connect to MongoDB and listen on provided port and all network interfaces.
@@ -34,7 +36,7 @@ async function startServer() {
 
 // Normalize a port into a number, string, or false.
 function normalizePort(val) {
-  var port = parseInt(val, 10);
+  let port = parseInt(val, 10);
   if (isNaN(port)) return val;
   if (port >= 0) return port;
   return false;
@@ -46,7 +48,7 @@ function onError(error) {
 
   if (error.syscall !== 'listen') throw error;
 
-  var bind = typeof port === 'string'
+  let bind = typeof port === 'string'
     ? 'Pipe ' + port
     : 'Port ' + port;
 
@@ -68,11 +70,11 @@ function onError(error) {
 
 // Event listener for HTTP server "listening" event.
 function onListening() {
-  var addr = server.address();
-  var bind = typeof addr === 'string'
+  let addr = server.address();
+  let bind = typeof addr === 'string'
     ? 'pipe ' + addr
     : addr.address + ':' + addr.port;
-  console.log('Server listening on ' + bind);
+  debug('Listening on ' + bind);
 }
 
 startServer();
